@@ -867,6 +867,10 @@ input:focus, textarea:focus {
 textarea { min-height: 96px; resize: vertical; }
 
 .sound-box { display: grid; gap: 8px; margin: 16px 0; }
+.role-picks { display: flex; gap: 8px; margin: 8px 0 4px; }
+.role-picks .is-active { border-color: var(--navy); box-shadow: 0 0 0 2px rgba(26, 43, 74, 0.18); }
+.sound-slot .role-state { display: block; font-size: 13px; color: var(--muted); margin-top: 4px; }
+.hint { color: var(--muted); font-size: 14px; margin: 4px 0 8px; }
 .sound-slot {
   display: flex;
   justify-content: space-between;

@@ -15,6 +15,15 @@ from app.content.loader import list_destinations, load_destination, resolve_engi
 from app.journey import music_queue
 from app.journey import store
 from app.journey import service
+from app.journey.layers import (
+    VALID_ROLES,
+    analyze_sound_entry,
+    bump_layers_version,
+    find_sound,
+    remix_existing_outputs,
+    replace_sound_entry,
+    sound_filename,
+)
 from app.ops import accounts as ops_accounts
 
 router = APIRouter(tags=["journey"])
@@ -327,6 +336,38 @@ def get_journey_sound(
     return FileResponse(path, media_type=media, filename=filename)
 
 
+@router.get("/api/journey/{journey_id}/sounds/{filename}/extract")
+def get_journey_sound_extract(
+    journey_id: str,
+    filename: str,
+    x_account_token: Optional[str] = Header(None),
+):
+    """只回傳擷取後的短句，不公開整段原檔給分享頁。"""
+    meta = _meta_or_404(journey_id)
+    _require_journey_owner(meta, x_account_token)
+    if "/" in filename or "\\" in filename or filename.startswith("."):
+        raise HTTPException(status_code=400, detail="檔名無效")
+    entry = next((s for s in (meta.get("sounds") or []) if s.get("filename") == filename), None)
+    if not entry:
+        raise HTTPException(status_code=404, detail="找不到錄音")
+    src = store.sounds_dir(journey_id) / filename
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="找不到錄音")
+    start = entry.get("clip_start")
+    end = entry.get("clip_end")
+    if start is None or end is None or not entry.get("usable"):
+        raise HTTPException(status_code=409, detail=entry.get("skip_reason") or "這段沒有可試聽的擷取結果")
+    from app.audio.recording_layers import extract_clip, load_mono
+    import soundfile as sf
+    import tempfile
+
+    audio, sr = load_mono(str(src))
+    clip = extract_clip(audio, sr, float(start), float(end))
+    extract_path = store.sounds_dir(journey_id) / f"extract-{filename}"
+    sf.write(str(extract_path), clip, sr)
+    return FileResponse(extract_path, media_type="audio/wav", filename=f"extract-{filename}")
+
+
 @router.post("/api/journey/{journey_id}/route")
 def set_route(journey_id: str, route_id: str = Form(...)):
     meta = _meta_or_404(journey_id)
@@ -334,6 +375,8 @@ def set_route(journey_id: str, route_id: str = Form(...)):
     routes = {r["id"]: r for r in (dest or {}).get("routes", [])}
     if route_id not in routes:
         raise HTTPException(status_code=400, detail="路線不存在")
+    if meta.get("route_id") and meta.get("route_id") != route_id:
+        bump_layers_version(meta)
     meta["route_id"] = route_id
     meta["status"] = "route"
     store.save_meta(journey_id, meta)
@@ -345,35 +388,69 @@ async def upload_sound(
     journey_id: str,
     file: UploadFile = File(...),
     slot: str = Form("sound"),
+    role: Optional[str] = Form(None),
+    label: Optional[str] = Form(None),
 ):
     meta = _meta_or_404(journey_id)
     if not SAFE_SLOT.match(slot):
         raise HTTPException(status_code=400, detail="slot 不合法")
+    role_val = (role or "").strip().lower() or None
+    if role_val and role_val not in VALID_ROLES:
+        raise HTTPException(status_code=400, detail="role 只能是 melody 或 rhythm")
     content = await file.read()
     if len(content) < 2000:
         raise HTTPException(status_code=400, detail="錄音太短，請再試一次")
     if len(content) > 25 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="檔案太大")
 
-    filename = f"{slot}.wav"
-    path = store.sounds_dir(journey_id) / filename
-    path.write_bytes(content)
+    filename = sound_filename(slot, role_val)
+    sounds_dir = store.sounds_dir(journey_id)
+    tmp_path = sounds_dir / f".{filename}.uploading"
+    final_path = sounds_dir / filename
+    tmp_path.write_bytes(content)
 
-    sounds = [s for s in meta.get("sounds", []) if s.get("slot") != slot]
-    sounds.append({"slot": slot, "filename": filename, "label": slot})
-    meta["sounds"] = sounds
-    meta["status"] = "collecting"
+    entry = {
+        "slot": slot,
+        "filename": filename,
+        "label": (label or slot)[:40],
+        "role": role_val,
+        "version": int(meta.get("layers_version") or 0) + 1,
+        "source": "tourist-upload",
+    }
+    if role_val:
+        analyzed = analyze_sound_entry(journey_id, {**entry, "filename": tmp_path.name})
+        entry.update({k: analyzed.get(k) for k in ("analysis", "analysis_version", "usable", "status", "skip_reason", "clip_start", "clip_end")})
+
+    # 上傳成功才替換舊檔
+    os_replace = __import__("os").replace
+    os_replace(tmp_path, final_path)
+    old = find_sound(meta, slot, role_val)
+    if old and old.get("filename") and old.get("filename") != filename:
+        try:
+            (sounds_dir / old["filename"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+    replace_sound_entry(meta, entry)
+    bump_layers_version(meta)
+    if meta.get("final_file") or meta.get("preview_file") or meta.get("final_voice_file"):
+        remix_existing_outputs(meta)
+    meta["status"] = meta.get("status") if meta.get("status") in ("done", "preview", "choosing") else "collecting"
     store.save_meta(journey_id, meta)
-    return {"ok": True, "sounds": sounds}
+    return {"ok": True, "sounds": meta.get("sounds") or [], "sound": entry}
 
 
 @router.delete("/api/journey/{journey_id}/sounds/{slot}")
-def delete_sound(journey_id: str, slot: str):
+def delete_sound(journey_id: str, slot: str, role: Optional[str] = None):
     meta = _meta_or_404(journey_id)
+    role_val = (role or "").strip().lower() or None
+    if role_val and role_val not in VALID_ROLES:
+        raise HTTPException(status_code=400, detail="role 只能是 melody 或 rhythm")
     sounds = meta.get("sounds", [])
     keep = []
     for s in sounds:
-        if s.get("slot") == slot:
+        same_slot = s.get("slot") == slot
+        same_role = (not role_val) or ((s.get("role") or None) == role_val)
+        if same_slot and same_role:
             try:
                 (store.sounds_dir(journey_id) / s["filename"]).unlink(missing_ok=True)
             except Exception:
@@ -381,6 +458,9 @@ def delete_sound(journey_id: str, slot: str):
         else:
             keep.append(s)
     meta["sounds"] = keep
+    bump_layers_version(meta)
+    if meta.get("final_file") or meta.get("preview_file") or meta.get("final_voice_file"):
+        remix_existing_outputs(meta)
     store.save_meta(journey_id, meta)
     return {"ok": True, "sounds": keep}
 

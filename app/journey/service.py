@@ -12,6 +12,7 @@ from typing import Dict, List, Optional
 
 from app.content.loader import auto_keywords, load_destination, resolve_engine_style, story_to_keywords
 from app.journey import store
+from app.journey.layers import apply_layers_to_output, material_for_compose, public_layer_status
 
 
 def _step(meta: dict, label: str) -> None:
@@ -21,6 +22,9 @@ def _step(meta: dict, label: str) -> None:
 
 
 def primary_sound_path(meta: dict) -> Optional[Path]:
+    preferred = material_for_compose(meta)
+    if preferred:
+        return preferred
     sounds = meta.get("sounds") or []
     if not sounds:
         return None
@@ -111,16 +115,18 @@ def build_sound_trace(meta: dict, destination: Optional[dict] = None) -> dict:
         "effects": effects,
         "headline": "你收集的聲音，這樣變成歌",
         "summary": (
-            "現場原音不會整段疊進成品（避免變吵），"
-            "但會分析出明暗、速度、輪廓與音高動機，寫進旋律；"
-            "AI 唱歌會沿用這些參數與你的歌詞來完成整曲。"
+            "旋律與節奏會先擷取清楚片段；通過檢查的短句才會輕輕混進成品。"
+            "未採用的素材會標原因，不會把整段環境聲或談話放進歌裡。"
+            "同時仍分析明暗、速度、輪廓與動機，寫進旋律與歌詞。"
         ),
         "into_final": [
             "旋律調性與速度（BPM／Key）",
             "由錄音輪廓推導的主旋律走向",
+            "通過檢查的節奏／旋律短句（若有採用）",
             "風格與感覺卡決定的編排語氣",
             "你的故事關鍵字寫成的歌詞",
         ],
+        "layers": public_layer_status(meta),
     }
 
 
@@ -214,6 +220,7 @@ def run_compose(journey_id: str) -> dict:
         dest_file = store.output_dir(journey_id) / out_name
         shutil.copyfile(preview_path, dest_file)
         meta["preview_file"] = out_name
+        apply_layers_to_output(meta, out_name, kind="preview")
     else:
         meta["preview_file"] = None
     meta["status"] = "preview"
@@ -237,7 +244,12 @@ def run_remake_preview(journey_id: str) -> dict:
     out_name = Path(preview_path).name
     dest_file = store.output_dir(journey_id) / out_name
     shutil.copyfile(preview_path, dest_file)
+    # 新預覽是乾淨底檔，清掉舊 base 再混一次
+    base = dest_file.with_name(f"{dest_file.stem}.base{dest_file.suffix}")
+    if base.exists():
+        base.unlink()
     meta["preview_file"] = out_name
+    apply_layers_to_output(meta, out_name, kind="preview")
     if meta.get("status") not in ("done", "finalizing"):
         meta["status"] = "preview"
     store.save_meta(journey_id, meta)
@@ -418,7 +430,8 @@ def run_finalize_ai(journey_id: str) -> dict:
         print(f"[journey] ACE-Step failed: {e}")
         raise RuntimeError("AI 唱歌製作失敗，請稍後再試") from e
 
-    shutil.copy2(out_dir / candidate["file"], out_dir / "final.mp3")
+    apply_layers_to_output(meta, candidate["file"], kind=f"candidate-{candidate['id']}")
+    _publish_candidate_as_final(meta, out_dir, candidate["file"])
     _remember_ace(meta, ace_stats, 1)
     meta["final_candidates"] = [candidate]
     meta["final_file"] = "final.mp3"
@@ -430,6 +443,22 @@ def run_finalize_ai(journey_id: str) -> dict:
     _set_finalize_progress(meta, 100, "完成")
     store.save_meta(journey_id, meta)
     return meta
+
+
+def _publish_candidate_as_final(meta: dict, out_dir: Path, candidate_file: str) -> None:
+    """把候選發成 final，並帶上乾淨底檔，之後只從底檔混一次。"""
+    src = out_dir / candidate_file
+    dest = out_dir / "final.mp3"
+    src_base = out_dir / f"{Path(candidate_file).stem}.base{Path(candidate_file).suffix}"
+    dest_base = out_dir / "final.base.mp3"
+    if src_base.exists():
+        shutil.copy2(src_base, dest_base)
+        shutil.copy2(src_base, dest)
+        apply_layers_to_output(meta, "final.mp3", kind="final")
+    else:
+        shutil.copy2(src, dest)
+        if dest_base.exists():
+            dest_base.unlink()
 
 
 def pick_final_candidate(journey_id: str, choice: str) -> dict:
@@ -453,8 +482,8 @@ def pick_final_candidate(journey_id: str, choice: str) -> dict:
     src = store.output_dir(journey_id) / picked["file"]
     if not src.exists():
         raise RuntimeError("選中的音檔不存在")
-    dest = store.output_dir(journey_id) / "final.mp3"
-    shutil.copy2(src, dest)
+    meta["final_candidates"] = cands
+    _publish_candidate_as_final(meta, store.output_dir(journey_id), picked["file"])
     meta["final_file"] = "final.mp3"
     meta["final_choice"] = picked["id"]
     meta["status"] = "done"
@@ -489,7 +518,11 @@ def run_finalize_voice(journey_id: str) -> dict:
     out_name = "final-voice" + Path(final_path).suffix
     dest_file = store.output_dir(journey_id) / out_name
     shutil.copyfile(final_path, dest_file)
+    base = dest_file.with_name(f"{dest_file.stem}.base{dest_file.suffix}")
+    if base.exists():
+        base.unlink()
     meta["final_voice_file"] = out_name
+    apply_layers_to_output(meta, out_name, kind="final-voice")
     meta["status"] = "done"
     meta["share_public"] = True
     _set_finalize_progress(meta, 100, "完成")

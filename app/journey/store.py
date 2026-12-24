@@ -314,8 +314,12 @@ def account_journey_detail(meta: Dict[str, Any]) -> Dict[str, Any]:
             continue
         sounds.append({
             "slot": s.get("slot"),
+            "role": s.get("role"),
             "label": s.get("label") or s.get("slot"),
             "filename": s.get("filename"),
+            "usable": s.get("usable"),
+            "status": s.get("status"),
+            "skip_reason": s.get("skip_reason") or "",
             "url": f"/api/journey/{jid}/sounds/{s['filename']}",
         })
     card.update({

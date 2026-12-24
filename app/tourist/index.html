@@ -161,7 +161,12 @@
             <h2>收集旅行聲音</h2>
             <p class="lead" id="collectLead">找一個最能代表「今天」的聲音。</p>
             <div class="sound-box" id="soundBox"></div>
-            <p class="status" id="collectSlotHint">點一個空格，開始錄音</p>
+            <div class="role-picks" id="rolePicks">
+              <button type="button" class="secondary is-active" id="btnRoleMelody" data-role="melody">錄旋律</button>
+              <button type="button" class="secondary" id="btnRoleRhythm" data-role="rhythm">錄節奏</button>
+            </div>
+            <p class="status" id="collectSlotHint">點一個任務，再選錄旋律或錄節奏</p>
+            <p class="hint" id="collectRoleHint">敲一小段有高低變化的聲音</p>
             <div class="rec-wrap">
               <button class="rec-orb" id="recBtn" type="button" aria-label="開始錄音">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -175,8 +180,11 @@
               <canvas class="rec-wave" id="recWave" width="320" height="56" hidden aria-hidden="true"></canvas>
             </div>
             <div class="actions">
-              <button class="secondary" id="btnPlayLast" disabled>聽聽看</button>
+              <button class="secondary" id="btnPlayLast" disabled>聽原音</button>
+              <button class="secondary" id="btnPlayExtract" disabled>聽擷取結果</button>
               <button class="secondary" id="btnRedo" disabled>再錄一次</button>
+              <button class="secondary" id="btnSkipRole">略過這軌</button>
+              <button class="secondary" id="btnDeleteRole">刪除這軌</button>
               <button class="primary" id="btnKeep" disabled>就用這個</button>
             </div>
             <audio id="collectPreview" style="display:none;width:100%;margin-top:12px;" controls></audio>

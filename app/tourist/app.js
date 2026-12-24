@@ -12,6 +12,7 @@
   let selectedSinger = null;
   let singerCatalog = [];
   let activeSlot = null;
+  let activeRole = "melody";
   let mediaRecorder = null;
   let chunks = [];
   let lastBlob = null;
@@ -231,6 +232,41 @@
     });
   }
 
+  function roleHint(role) {
+    return role === "rhythm"
+      ? "敲出自己的節奏，中間可以停一下"
+      : "敲一小段有高低變化的聲音";
+  }
+
+  function findSound(slot, role) {
+    return (journey.sounds || []).find((s) => s.slot === slot && (s.role || "") === (role || ""))
+      || (journey.sounds || []).find((s) => s.slot === slot && !s.role);
+  }
+
+  function stopCollectPlayback() {
+    const preview = $("collectPreview");
+    if (preview) {
+      preview.pause();
+    }
+  }
+
+  async function leaveCollectTrack() {
+    stopCollectPlayback();
+    if (recording) await stopCollectRecording();
+    else if (recStream) {
+      recStream.getTracks().forEach((t) => t.stop());
+      recStream = null;
+    }
+  }
+
+  function setActiveRole(role) {
+    activeRole = role === "rhythm" ? "rhythm" : "melody";
+    $("btnRoleMelody")?.classList.toggle("is-active", activeRole === "melody");
+    $("btnRoleRhythm")?.classList.toggle("is-active", activeRole === "rhythm");
+    if ($("collectRoleHint")) $("collectRoleHint").textContent = roleHint(activeRole);
+    refreshSoundBoxState();
+  }
+
   function setupSoundBox() {
     const box = $("soundBox");
     box.innerHTML = "";
@@ -244,42 +280,58 @@
       const row = document.createElement("div");
       row.className = "sound-slot";
       row.dataset.slot = t.id;
-      row.innerHTML = `<div><strong>${i + 1}. ${t.label}</strong><div class="status" data-state>尚未收集</div></div><button class="secondary" type="button">選擇</button>`;
-      row.addEventListener("click", () => {
+      row.innerHTML = `<div><strong>${i + 1}. ${t.label}</strong><div class="status" data-state>尚未收集</div><span class="role-state" data-roles></span></div><button class="secondary" type="button">選擇</button>`;
+      row.addEventListener("click", async () => {
+        await leaveCollectTrack();
         activeSlot = t.id;
         $("collectSlotHint").textContent = `正在收集：${t.label}`;
         box.querySelectorAll(".sound-slot").forEach((s) => {
           s.classList.toggle("is-active", s.dataset.slot === activeSlot);
         });
+        refreshSoundBoxState();
       });
       box.appendChild(row);
     });
     const first = box.querySelector(".sound-slot");
     if (first) first.classList.add("is-active");
     $("collectLead").textContent = selectedRoute
-      ? `${selectedRoute.label}：找到這些聲音，再進入創作。`
+      ? `${selectedRoute.label}：每個任務都可以錄旋律和節奏，單軌也能繼續。`
       : "找一個最能代表今天的聲音。";
     $("collectSlotHint").textContent = `正在收集：${tasks[0].label}`;
+    setActiveRole(activeRole);
     refreshSoundBoxState();
   }
 
   function refreshSoundBoxState() {
-    const done = new Set((journey.sounds || []).map((s) => s.slot));
+    const sounds = journey.sounds || [];
     document.querySelectorAll("#soundBox .sound-slot").forEach((row) => {
       const slot = row.dataset.slot;
       const state = row.querySelector("[data-state]");
-      if (done.has(slot)) {
+      const roles = row.querySelector("[data-roles]");
+      const melody = sounds.find((s) => s.slot === slot && s.role === "melody");
+      const rhythm = sounds.find((s) => s.slot === slot && s.role === "rhythm");
+      const legacy = sounds.find((s) => s.slot === slot && !s.role);
+      const bits = [];
+      if (melody) bits.push(melody.usable === false ? "旋律未採用" : "旋律 ✓");
+      if (rhythm) bits.push(rhythm.usable === false ? "節奏未採用" : "節奏 ✓");
+      if (legacy) bits.push("舊版聲音 ✓");
+      if (melody || rhythm || legacy) {
         row.classList.add("done");
         state.textContent = "已收集 ✓";
       } else {
         row.classList.remove("done");
         state.textContent = "尚未收集";
       }
+      if (roles) roles.textContent = bits.join("　") || "可錄旋律或節奏";
     });
-    const need = document.querySelectorAll("#soundBox .sound-slot").length;
-    const have = done.size;
-    $("btnCollectNext").disabled = have < Math.min(1, need);
-    if (have >= 1) $("btnCollectNext").disabled = false;
+    const have = sounds.length;
+    $("btnCollectNext").disabled = have < 1;
+    const current = findSound(activeSlot, activeRole);
+    if ($("btnPlayExtract")) $("btnPlayExtract").disabled = !(current && current.usable && current.filename);
+    if ($("btnDeleteRole")) $("btnDeleteRole").disabled = !current;
+    if (current && current.usable === false && current.skip_reason) {
+      setStatus($("collectStatus"), current.skip_reason);
+    }
   }
 
   async function ensureJourney() {
@@ -888,8 +940,11 @@
         ? lastBlob
         : await blobToWav(lastBlob);
       const fd = new FormData();
-      fd.append("file", wavBlob, `${activeSlot}.wav`);
+      fd.append("file", wavBlob, `${activeSlot}-${activeRole}.wav`);
       fd.append("slot", activeSlot);
+      fd.append("role", activeRole);
+      const task = ((selectedRoute && selectedRoute.soundTasks) || []).find((t) => t.id === activeSlot);
+      if (task?.label) fd.append("label", `${task.label}・${activeRole === "rhythm" ? "節奏" : "旋律"}`);
       const data = await api(`/api/journey/${journey.id}/sounds`, {
         method: "POST",
         body: fd,
@@ -897,7 +952,13 @@
       });
       journey.sounds = data.sounds;
       refreshSoundBoxState();
-      setStatus($("collectStatus"), "已收進聲音盒");
+      const saved = data.sound || findSound(activeSlot, activeRole);
+      if (saved && saved.usable === false) {
+        setStatus($("collectStatus"), saved.skip_reason || "這段未採用，可重錄或略過", true);
+      } else {
+        setStatus($("collectStatus"), "已收進聲音盒，可聽擷取結果");
+        if ($("btnPlayExtract")) $("btnPlayExtract").disabled = false;
+      }
       $("btnKeep").disabled = true;
     } catch (err) {
       setStatus($("collectStatus"), err.message || "上傳失敗", true);
@@ -1855,7 +1916,49 @@
   $("recBtn").addEventListener("click", () => {
     startRecording().catch((e) => setStatus($("collectStatus"), e.message || "錄音失敗", true));
   });
+  $("btnRoleMelody")?.addEventListener("click", async () => {
+    await leaveCollectTrack();
+    setActiveRole("melody");
+  });
+  $("btnRoleRhythm")?.addEventListener("click", async () => {
+    await leaveCollectTrack();
+    setActiveRole("rhythm");
+  });
   $("btnPlayLast").addEventListener("click", () => $("collectPreview").play());
+  $("btnPlayExtract")?.addEventListener("click", async () => {
+    const current = findSound(activeSlot, activeRole);
+    if (!current?.filename || !journey?.id) return;
+    stopCollectPlayback();
+    const preview = $("collectPreview");
+    const url = `/api/journey/${journey.id}/sounds/${encodeURIComponent(current.filename)}/extract`;
+    try {
+      const res = await fetch(url, { headers: authHeaders() });
+      if (!res.ok) throw new Error("還沒有可聽的擷取結果");
+      const blob = await res.blob();
+      if (preview.src) URL.revokeObjectURL(preview.src);
+      preview.src = URL.createObjectURL(blob);
+      preview.style.display = "block";
+      await preview.play();
+    } catch (err) {
+      setStatus($("collectStatus"), err.message || "無法播放擷取結果", true);
+    }
+  });
+  $("btnSkipRole")?.addEventListener("click", () => {
+    setStatus($("collectStatus"), activeRole === "rhythm" ? "已略過節奏，可改錄旋律或下一步" : "已略過旋律，可改錄節奏或下一步");
+  });
+  $("btnDeleteRole")?.addEventListener("click", async () => {
+    if (!journey?.id || !activeSlot) return;
+    try {
+      const data = await api(`/api/journey/${journey.id}/sounds/${encodeURIComponent(activeSlot)}?role=${activeRole}`, {
+        method: "DELETE",
+      });
+      journey.sounds = data.sounds;
+      refreshSoundBoxState();
+      setStatus($("collectStatus"), "已刪除這軌");
+    } catch (err) {
+      setStatus($("collectStatus"), err.message || "刪除失敗", true);
+    }
+  });
   $("btnRedo").addEventListener("click", () => {
     lastBlob = null;
     $("btnKeep").disabled = true;
