@@ -2,6 +2,7 @@
 
 **分支：** `feature/journey-recording-layers`  
 **第一階段提交：** `7b8462686ad8b570489b4126ae17010b5c66f217`  
+**第二階段提交：** `1223553afb541a02766e9e3365a39c1a9a87f9e1`  
 **基準：** `3000bb0`（已確認為祖先）  
 **未推 main、未部署、未呼叫 ACE／付費生成、未 pop／drop V2 stash。**
 
@@ -17,7 +18,7 @@ V2 暫存仍在：`stash@{0}: preserve unrelated wip before recording-layers`。
 | V2 `/v2`、`app/tourist_v2/` | **未涵蓋**。目前工作區沒有這批檔案；相關 WIP 仍在 stash，本次未取出、未改 |
 
 第一階段審查用 patch：`docs/phase2/phase1-7b84626.patch`  
-結案累積 patch：commit 後另存 `docs/phase2/cumulative-3000bb0-HEAD.patch`
+結案累積 patch：`docs/phase2/cumulative-3000bb0-HEAD.patch`（不含憑證、個資、音檔）
 
 ---
 
