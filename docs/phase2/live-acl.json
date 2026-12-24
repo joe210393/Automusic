@@ -1,0 +1,142 @@
+{
+  "acl": [
+    {
+      "name": "unauth GET journey",
+      "expected": 401,
+      "actual": 401,
+      "fields": [
+        "detail"
+      ]
+    },
+    {
+      "name": "other GET journey",
+      "expected": 403,
+      "actual": 403,
+      "fields": [
+        "detail"
+      ]
+    },
+    {
+      "name": "owner GET journey",
+      "expected": 200,
+      "actual": 200,
+      "fields": [
+        "account_id",
+        "ai_singer_id",
+        "bpm",
+        "companions",
+        "compose_steps",
+        "compute_usage",
+        "cover_file",
+        "created",
+        "destination",
+        "engine_style",
+        "error",
+        "feeling",
+        "final_file",
+        "final_voice_file",
+        "id",
+        "key",
+        "layer_mix_cache",
+        "layers_version",
+        "lyrics",
+        "memory",
+        "mood_id",
+        "nickname",
+        "notes",
+        "place",
+        "preview_file",
+        "route_id",
+        "share_public",
+        "slug",
+        "sounds",
+        "status",
+        "title",
+        "token_usage",
+        "updated",
+        "voiceprint_consent"
+      ]
+    },
+    {
+      "name": "unauth GET sound",
+      "expected": 401,
+      "actual": 401,
+      "fields": [
+        "detail"
+      ]
+    },
+    {
+      "name": "other GET extract",
+      "expected": 403,
+      "actual": 403,
+      "fields": [
+        "detail"
+      ]
+    },
+    {
+      "name": "unauth DELETE",
+      "expected": 401,
+      "actual": 401,
+      "fields": [
+        "detail"
+      ]
+    },
+    {
+      "name": "other DELETE",
+      "expected": 403,
+      "actual": 403,
+      "fields": [
+        "detail"
+      ]
+    },
+    {
+      "name": "public share payload",
+      "expected": 200,
+      "actual": 200,
+      "fields": [
+        "ai_singer_label",
+        "audio_url",
+        "audio_voice_url",
+        "chorus",
+        "companions",
+        "core_line",
+        "created",
+        "cta_path",
+        "destination",
+        "feeling",
+        "has_voice_final",
+        "memory",
+        "nickname",
+        "place",
+        "route_id",
+        "slug",
+        "title",
+        "verse"
+      ]
+    }
+  ],
+  "share_keys": [
+    "ai_singer_label",
+    "audio_url",
+    "audio_voice_url",
+    "chorus",
+    "companions",
+    "core_line",
+    "created",
+    "cta_path",
+    "destination",
+    "feeling",
+    "has_voice_final",
+    "memory",
+    "nickname",
+    "place",
+    "route_id",
+    "slug",
+    "title",
+    "verse"
+  ],
+  "mixed": "cdb081575a42",
+  "base": "79ead919ff0a",
+  "journey_mask": "LN7h…",
+  "slug_mask": "4m…"
+}

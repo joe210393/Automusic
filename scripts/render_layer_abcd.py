@@ -42,7 +42,9 @@ def main() -> int:
         "melody_gain": 0.16,
         "rhythm_mute": False,
         "melody_mute": False,
+        "rhythm_layout": "intro",
     }
+    background = {**settings, "rhythm_layout": "background"}
 
     # A：原版複製
     a_path = out / "A-original.mp3"
@@ -58,6 +60,12 @@ def main() -> int:
             "rhythm": {"path": str(rhythm_path), "analysis": r_an},
             "melody": {"path": str(melody_path), "analysis": m_an},
         },
+        "B-rhythm-background": {"rhythm": {"path": str(rhythm_path), "analysis": r_an}, "melody": None, "settings": background},
+        "D-both-background": {
+            "rhythm": {"path": str(rhythm_path), "analysis": r_an},
+            "melody": {"path": str(melody_path), "analysis": m_an},
+            "settings": background,
+        },
     }
     report = {
         "base": str(base),
@@ -68,23 +76,26 @@ def main() -> int:
         "listen_points": {},
     }
     for name, mats in variants.items():
+        use = mats.get("settings") or settings
         mix, sr, info = mix_layers_onto_base(
             base,
             rhythm=mats["rhythm"],
             melody=mats["melody"],
             song_bpm=args.bpm,
             song_key=args.key,
-            settings=settings,
+            settings=use,
         )
         dest = out / f"{name}.mp3"
         write_mix_atomic(mix, sr, dest)
         report["files"][name] = str(dest)
         report["listen_points"][name] = {
             "rhythm_at": (info.get("rhythm") or {}).get("placed_at"),
+            "rhythm_placements": (info.get("rhythm") or {}).get("placements"),
             "melody_at": (info.get("melody") or {}).get("placed_at"),
-            "rhythm_gain": settings["rhythm_gain"],
-            "melody_gain": settings["melody_gain"],
-            "note": "預設音量待董事長試聽後再定",
+            "rhythm_gain": use["rhythm_gain"],
+            "melody_gain": use["melody_gain"],
+            "rhythm_layout": use.get("rhythm_layout"),
+            "note": "合成素材比較用，非正式真人驗收；音量維持 0.26／0.16",
         }
 
     (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

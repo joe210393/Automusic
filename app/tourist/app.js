@@ -1943,8 +1943,27 @@
       setStatus($("collectStatus"), err.message || "無法播放擷取結果", true);
     }
   });
-  $("btnSkipRole")?.addEventListener("click", () => {
-    setStatus($("collectStatus"), activeRole === "rhythm" ? "已略過節奏，可改錄旋律或下一步" : "已略過旋律，可改錄節奏或下一步");
+  $("btnSkipRole")?.addEventListener("click", async () => {
+    if (!journey?.id || !activeSlot) {
+      setStatus($("collectStatus"), activeRole === "rhythm" ? "已略過節奏，可改錄旋律或下一步" : "已略過旋律，可改錄節奏或下一步");
+      return;
+    }
+    const current = findSound(activeSlot, activeRole);
+    if (!current) {
+      setStatus($("collectStatus"), activeRole === "rhythm" ? "已略過節奏，可改錄旋律或下一步" : "已略過旋律，可改錄節奏或下一步");
+      return;
+    }
+    try {
+      const data = await api(`/api/journey/${journey.id}/sounds/${encodeURIComponent(activeSlot)}/skip?role=${activeRole}`, {
+        method: "POST",
+        body: "{}",
+      });
+      journey.sounds = data.sounds;
+      refreshSoundBoxState();
+      setStatus($("collectStatus"), "已略過這軌，這段不會放進歌曲");
+    } catch (err) {
+      setStatus($("collectStatus"), err.message || "略過失敗", true);
+    }
   });
   $("btnDeleteRole")?.addEventListener("click", async () => {
     if (!journey?.id || !activeSlot) return;

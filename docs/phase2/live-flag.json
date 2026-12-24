@@ -1,0 +1,13 @@
+{
+  "flag0_existing_kept_mix": true,
+  "restore_matched_base": true,
+  "flag0_new_preview_stayed_clean": true,
+  "hashes": {
+    "mixed": "cdb081575a42",
+    "base": "79ead919ff0a",
+    "preview": "49b41ada6b86"
+  },
+  "journey_mask": "LN7h\u2026",
+  "flag1_reenabled_remix_differs_from_base": true,
+  "reenabled_hash": "cdb081575a42"
+}

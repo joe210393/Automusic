@@ -1,0 +1,100 @@
+{
+  "a": {
+    "label": "pattern-a",
+    "placed_at": 0.5,
+    "rows": [
+      {
+        "i": 1,
+        "source": 0.2034,
+        "mapped": 0.512,
+        "measured": 0.512,
+        "error_ms": 0.0
+      },
+      {
+        "i": 2,
+        "source": 0.4248,
+        "mapped": 0.7334,
+        "measured": 0.7334,
+        "error_ms": 0.0
+      },
+      {
+        "i": 3,
+        "source": 1.1536,
+        "mapped": 1.4622,
+        "measured": 1.4622,
+        "error_ms": 0.0
+      },
+      {
+        "i": 4,
+        "source": 1.3651,
+        "mapped": 1.6737,
+        "measured": 1.6737,
+        "error_ms": 0.0
+      },
+      {
+        "i": 5,
+        "source": 1.5837,
+        "mapped": 1.8923,
+        "measured": 1.8923,
+        "error_ms": 0.0
+      }
+    ],
+    "extra": [],
+    "detected": [
+      0.5120181405895692,
+      0.7334013605442177,
+      1.4621768707482994,
+      1.6736961451247165,
+      1.8923129251700679
+    ]
+  },
+  "b": {
+    "label": "pattern-b",
+    "placed_at": 0.5,
+    "rows": [
+      {
+        "i": 1,
+        "source": 0.1834,
+        "mapped": 0.512,
+        "measured": 0.512,
+        "error_ms": 0.0
+      },
+      {
+        "i": 2,
+        "source": 0.955,
+        "mapped": 1.2836,
+        "measured": 1.2836,
+        "error_ms": 0.0
+      },
+      {
+        "i": 3,
+        "source": 1.1837,
+        "mapped": 1.5122,
+        "measured": 1.5122,
+        "error_ms": 0.0
+      },
+      {
+        "i": 4,
+        "source": 1.7253,
+        "mapped": 2.0539,
+        "measured": 2.0539,
+        "error_ms": 0.0
+      },
+      {
+        "i": 5,
+        "source": 1.9438,
+        "mapped": 2.2723,
+        "measured": 2.2723,
+        "error_ms": 0.0
+      }
+    ],
+    "extra": [],
+    "detected": [
+      0.5120181405895692,
+      1.2836054421768708,
+      1.5122448979591836,
+      2.0538775510204084,
+      2.2723356009070295
+    ]
+  }
+}

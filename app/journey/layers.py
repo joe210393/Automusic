@@ -106,6 +106,7 @@ def analyze_sound_entry(journey_id: str, entry: dict) -> dict:
 
 def pick_role_material(meta: dict, role: str) -> Optional[dict]:
     chosen = None
+    chosen_ver = -1
     for s in meta.get("sounds") or []:
         if not isinstance(s, dict):
             continue
@@ -114,10 +115,46 @@ def pick_role_material(meta: dict, role: str) -> Optional[dict]:
         if s.get("usable") is False:
             continue
         path = store.sounds_dir(meta["id"]) / s.get("filename", "")
-        if path.exists():
+        if not path.exists():
+            continue
+        ver = int(s.get("version") or 0)
+        if ver >= chosen_ver:
             chosen = s
-            break
+            chosen_ver = ver
     return chosen
+
+
+def skip_sound_role(meta: dict, slot: str, role: str) -> Optional[dict]:
+    entry = find_sound(meta, slot, role)
+    if not entry:
+        return None
+    entry["usable"] = False
+    entry["status"] = "skipped"
+    entry["user_excluded"] = True
+    entry["skip_reason"] = "已依你的選擇略過這軌，不會放進歌曲"
+    bump_layers_version(meta)
+    return entry
+
+
+def merge_live_layer_state(meta: dict) -> dict:
+    """背景工作結束前改讀磁碟上最新收音，避免舊工作覆寫重錄結果。"""
+    try:
+        disk = store.load_meta(meta["id"])
+    except (FileNotFoundError, ValueError):
+        return meta
+    for key in ("sounds", "layers_version", "layer_mix", "layer_mix_cache", "layer_mix_report", "layer_status"):
+        if key in disk:
+            meta[key] = disk[key]
+    return meta
+
+
+def ensure_clean_base(out_dir: Path, mixed_name: str) -> Path:
+    """只在尚未有底檔時，把目前檔視為乾淨來源備份。呼叫端必須保證此時尚未混音。"""
+    mixed_path = Path(out_dir) / mixed_name
+    base_path = Path(out_dir) / f"{mixed_path.stem}.base{mixed_path.suffix}"
+    if mixed_path.exists() and not base_path.exists():
+        shutil.copy2(mixed_path, base_path)
+    return base_path
 
 
 def material_for_compose(meta: dict) -> Optional[Path]:
@@ -186,17 +223,42 @@ def apply_layers_to_output(meta: dict, mixed_name: str, *, kind: str) -> dict:
     melody_s = pick_role_material(meta, ROLE_MELODY)
     materials = [m for m in (rhythm_s, melody_s) if m]
 
-    # 若混音功能開但沒有可用雙軌，維持原檔，並確保有底檔備份
+    # 若混音功能開但沒有可用雙軌：有底檔就還原，避免略過後仍留舊混音
     if not materials:
-        if not base_path.exists():
+        if base_path.exists():
+            shutil.copy2(base_path, mixed_path)
+        elif mixed_path.exists():
             shutil.copy2(mixed_path, base_path)
+        cache.pop(kind, None)
+        meta["layer_mix_cache"] = cache or None
+        meta["layer_status"] = public_layer_status(meta)
         return meta
 
-    # 第一次：目前檔就是乾淨底檔
+    # 第一次：目前檔就是乾淨底檔。若已混過卻沒有底檔，拒絕把混音檔當來源。
     if not base_path.exists():
+        if cache.get(kind):
+            print("[journey] missing clean base after mix; keep current file")
+            meta["layer_mix_error"] = "找不到乾淨底檔，已保留目前成品"
+            return meta
         shutil.copy2(mixed_path, base_path)
 
-    key = mix_key(base_path, materials, settings)
+    key = mix_key(
+        base_path,
+        [
+            {
+                "slot": m.get("slot"),
+                "role": m.get("role"),
+                "filename": m.get("filename"),
+                "version": m.get("version"),
+                "usable": m.get("usable"),
+                "clip_start": m.get("clip_start"),
+                "clip_end": m.get("clip_end"),
+                "user_excluded": m.get("user_excluded"),
+            }
+            for m in materials
+        ],
+        settings,
+    )
     cache_id = f"{kind}:{key}"
     if cache.get(kind) == cache_id and mixed_path.exists():
         return meta

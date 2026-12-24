@@ -12,7 +12,13 @@ from typing import Dict, List, Optional
 
 from app.content.loader import auto_keywords, load_destination, resolve_engine_style, story_to_keywords
 from app.journey import store
-from app.journey.layers import apply_layers_to_output, material_for_compose, public_layer_status
+from app.journey.layers import (
+    apply_layers_to_output,
+    ensure_clean_base,
+    material_for_compose,
+    merge_live_layer_state,
+    public_layer_status,
+)
 
 
 def _step(meta: dict, label: str) -> None:
@@ -220,6 +226,8 @@ def run_compose(journey_id: str) -> dict:
         dest_file = store.output_dir(journey_id) / out_name
         shutil.copyfile(preview_path, dest_file)
         meta["preview_file"] = out_name
+        ensure_clean_base(store.output_dir(journey_id), out_name)
+        merge_live_layer_state(meta)
         apply_layers_to_output(meta, out_name, kind="preview")
     else:
         meta["preview_file"] = None
@@ -243,12 +251,15 @@ def run_remake_preview(journey_id: str) -> dict:
     preview_path = _render_arrangement(meta, use_voiceprint=False)
     out_name = Path(preview_path).name
     dest_file = store.output_dir(journey_id) / out_name
-    shutil.copyfile(preview_path, dest_file)
+    if Path(preview_path).resolve() != dest_file.resolve():
+        shutil.copyfile(preview_path, dest_file)
     # 新預覽是乾淨底檔，清掉舊 base 再混一次
     base = dest_file.with_name(f"{dest_file.stem}.base{dest_file.suffix}")
     if base.exists():
         base.unlink()
     meta["preview_file"] = out_name
+    ensure_clean_base(store.output_dir(journey_id), out_name)
+    merge_live_layer_state(meta)
     apply_layers_to_output(meta, out_name, kind="preview")
     if meta.get("status") not in ("done", "finalizing"):
         meta["status"] = "preview"
@@ -430,6 +441,9 @@ def run_finalize_ai(journey_id: str) -> dict:
         print(f"[journey] ACE-Step failed: {e}")
         raise RuntimeError("AI 唱歌製作失敗，請稍後再試") from e
 
+    # 剛轉出的候選是乾淨底檔，先備份再混；同時改讀最新收音，避免舊工作覆寫重錄
+    ensure_clean_base(out_dir, candidate["file"])
+    merge_live_layer_state(meta)
     apply_layers_to_output(meta, candidate["file"], kind=f"candidate-{candidate['id']}")
     _publish_candidate_as_final(meta, out_dir, candidate["file"])
     _remember_ace(meta, ace_stats, 1)
@@ -441,6 +455,8 @@ def run_finalize_ai(journey_id: str) -> dict:
     meta["ai_singer_label"] = tpl.get("label")
     meta["status"] = "done"
     _set_finalize_progress(meta, 100, "完成")
+    merge_live_layer_state(meta)
+    apply_layers_to_output(meta, "final.mp3", kind="final")
     store.save_meta(journey_id, meta)
     return meta
 
@@ -451,14 +467,17 @@ def _publish_candidate_as_final(meta: dict, out_dir: Path, candidate_file: str) 
     dest = out_dir / "final.mp3"
     src_base = out_dir / f"{Path(candidate_file).stem}.base{Path(candidate_file).suffix}"
     dest_base = out_dir / "final.base.mp3"
-    if src_base.exists():
-        shutil.copy2(src_base, dest_base)
-        shutil.copy2(src_base, dest)
-        apply_layers_to_output(meta, "final.mp3", kind="final")
-    else:
-        shutil.copy2(src, dest)
-        if dest_base.exists():
-            dest_base.unlink()
+    # 只採用該候選自己的乾淨底檔。沒有底檔時，僅在尚未混過的情況下把候選當乾淨來源。
+    if not src_base.exists():
+        cache = meta.get("layer_mix_cache") if isinstance(meta.get("layer_mix_cache"), dict) else {}
+        already_mixed = any(str(k).startswith("candidate-") or k == "final" for k in cache)
+        if already_mixed:
+            raise RuntimeError("找不到這版的乾淨底檔，請重新製作")
+        shutil.copy2(src, src_base)
+    shutil.copy2(src_base, dest_base)
+    shutil.copy2(src_base, dest)
+    merge_live_layer_state(meta)
+    apply_layers_to_output(meta, "final.mp3", kind="final")
 
 
 def pick_final_candidate(journey_id: str, choice: str) -> dict:
@@ -483,6 +502,7 @@ def pick_final_candidate(journey_id: str, choice: str) -> dict:
     if not src.exists():
         raise RuntimeError("選中的音檔不存在")
     meta["final_candidates"] = cands
+    merge_live_layer_state(meta)
     _publish_candidate_as_final(meta, store.output_dir(journey_id), picked["file"])
     meta["final_file"] = "final.mp3"
     meta["final_choice"] = picked["id"]
@@ -522,6 +542,8 @@ def run_finalize_voice(journey_id: str) -> dict:
     if base.exists():
         base.unlink()
     meta["final_voice_file"] = out_name
+    ensure_clean_base(store.output_dir(journey_id), out_name)
+    merge_live_layer_state(meta)
     apply_layers_to_output(meta, out_name, kind="final-voice")
     meta["status"] = "done"
     meta["share_public"] = True

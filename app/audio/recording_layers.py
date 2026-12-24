@@ -133,15 +133,51 @@ def speech_risk(audio: np.ndarray, sr: int) -> Dict[str, Any]:
         energies.append(float(np.mean(frag ** 2)))
     z = np.array(zcrs)
     e = np.array(energies)
-    active = e > max(np.median(e) * 2.5, 1e-5)
+    floor = float(np.percentile(e, 10))
+    peak_e = float(np.max(e)) if e.size else 0.0
+    # 敲擊有明顯動態；持續談話能量接近持平，不能再用中位數倍數當活躍門檻
+    if peak_e > max(floor * 8.0, 1e-5):
+        active = e > max(floor * 4.0, peak_e * 0.08, 1e-5)
+    else:
+        active = e > max(floor * 0.55, 1e-5)
     if not np.any(active):
-        return {"risk": False, "score": 0.0}
+        return {"risk": False, "undetermined": False, "score": 0.0, "active_ratio": 0.0}
     z_act = z[active]
     # 談話：活躍段過零率集中在語音帶，且活躍比例高
     mid_z = float(np.mean((z_act > 0.04) & (z_act < 0.22)))
     active_ratio = float(np.mean(active))
     score = mid_z * 0.7 + min(1.0, active_ratio) * 0.3
-    return {"risk": score >= 0.62 and active_ratio >= 0.35, "score": score}
+    risk = score >= 0.62 and active_ratio >= 0.35
+    # 無法判定時也預設略過，避免把談話放進成品
+    undetermined = (not risk) and score >= 0.42 and active_ratio >= 0.22
+    return {
+        "risk": risk,
+        "undetermined": undetermined,
+        "score": score,
+        "active_ratio": active_ratio,
+    }
+
+
+def speech_should_skip(speech: Optional[dict]) -> bool:
+    info = speech or {}
+    return bool(info.get("risk") or info.get("undetermined"))
+
+
+def between_hit_gap_rms(audio: np.ndarray, sr: int, events: List[dict]) -> float:
+    """敲擊空隙的 RMS。乾淨敲擊接近靜音；夾雜談話會明顯升高。"""
+    x = np.asarray(audio, dtype=np.float32)
+    if x.size == 0 or sr <= 0:
+        return 0.0
+    mask = np.ones(len(x), dtype=bool)
+    for ev in events or []:
+        center = int(float(ev.get("time") or 0) * sr)
+        a = max(0, center - int(0.04 * sr))
+        b = min(len(x), center + int(0.18 * sr))
+        mask[a:b] = False
+    gap = x[mask]
+    if gap.size < sr // 8:
+        return 0.0
+    return float(np.sqrt(np.mean(gap ** 2)))
 
 
 def detect_melody_phrase(audio: np.ndarray, sr: int) -> Dict[str, Any]:
@@ -193,10 +229,15 @@ def detect_melody_phrase(audio: np.ndarray, sr: int) -> Dict[str, Any]:
         if b["start"] - a["end"] >= 0.12:
             rest_count += 1
 
-    if speech["risk"] and span < 3:
+    if speech_should_skip(speech):
+        reason = (
+            "疑似夾雜談話，無法安全分離，已略過這段旋律"
+            if speech.get("risk")
+            else "無法判定是否夾雜談話，已先略過這段旋律"
+        )
         return {
             "usable": False,
-            "reason": "疑似夾雜談話，無法安全分離，已略過這段旋律",
+            "reason": reason,
             "notes": notes,
             "speech": speech,
         }
@@ -276,12 +317,18 @@ def analyze_file(path: str, role: str) -> Dict[str, Any]:
         clip, start, end = rhythm_clip_from_events(audio, sr, det.get("events") or [])
         usable = bool(det.get("usable"))
         reason = det.get("reason") or ""
-        if usable and speech["risk"]:
+        gap_rms = between_hit_gap_rms(audio, sr, det.get("events") or [])
+        speech = {**speech, "gap_rms": gap_rms}
+        if usable and (speech_should_skip(speech) or gap_rms >= 0.025):
             usable = False
-            reason = "疑似夾雜談話，無法安全分離，已略過這段節奏"
+            if speech.get("risk") or gap_rms >= 0.025:
+                reason = "疑似夾雜談話，無法安全分離，已略過這段節奏"
+            else:
+                reason = "無法判定是否夾雜談話，已先略過這段節奏"
         return {
             **base,
             **det,
+            "speech": speech,
             "usable": usable,
             "reason": reason,
             "clip_start": start,

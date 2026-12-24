@@ -29,6 +29,8 @@ DEFAULT_MIX = {
     "melody_gain": 0.16,
     "rhythm_mute": False,
     "melody_mute": False,
+    # intro：只放一段，方便對照；background：片頭＋主歌後再放一次，避免整曲密鋪
+    "rhythm_layout": "intro",
 }
 
 
@@ -137,6 +139,37 @@ def find_placement(base: np.ndarray, sr: int, clip_len: int, prefer: str) -> int
     # 節奏取次佳，避免和旋律搶同一空隙
     pick = scores[min(1, len(scores) - 1)][1]
     return int(min(max_start, pick))
+
+
+def find_later_placement(base: np.ndarray, sr: int, clip_len: int, avoid_starts: List[int]) -> Optional[int]:
+    """在主歌之後找第二個可聽位置。只多放一次，不整曲循環。"""
+    stereo = _to_stereo(base)
+    mono = np.mean(stereo, axis=1)
+    env = _rms_envelope(mono, sr)
+    if env.size == 0 or clip_len <= 0:
+        return None
+    hop = max(1, int(sr * 0.25))
+    need = max(1, int(np.ceil(clip_len / hop)))
+    max_start = max(0, len(mono) - clip_len - int(sr * 0.8))
+    lo = int(len(mono) * 0.38)
+    hi = min(max_start, int(len(mono) * 0.72))
+    if hi <= lo:
+        return None
+    start_i = max(1, int(lo / hop))
+    end_i = max(start_i + 1, min(len(env) - need, int(hi / hop) + 1))
+    scores = []
+    for i in range(start_i, end_i):
+        start = i * hop
+        if start > hi:
+            break
+        if any(abs(start - prev) < clip_len + int(sr * 0.6) for prev in avoid_starts):
+            continue
+        window = env[i : i + need]
+        scores.append((float(np.mean(window)), start))
+    if not scores:
+        return None
+    scores.sort()
+    return int(scores[0][1])
 
 
 def _time_scale(clip: np.ndarray, scale: float) -> np.ndarray:
@@ -298,10 +331,20 @@ def mix_layers_onto_base(
             if melody_start is not None and abs(start - melody_start) < sr * 1.2:
                 start = min(len(base) - len(clip) - 1, melody_start + int(sr * 2.4))
                 start = max(0, start)
-            _overlay(mix, clip, start, float(settings.get("rhythm_gain") or 0.34), duck)
+            gain = float(settings.get("rhythm_gain") or 0.34)
+            starts = [start]
+            layout = str(settings.get("rhythm_layout") or "intro")
+            if layout == "background":
+                later = find_later_placement(base, sr, len(clip), starts + ([melody_start] if melody_start is not None else []))
+                if later is not None:
+                    starts.append(later)
+            for placed in starts:
+                _overlay(mix, clip, placed, gain, duck)
             report["rhythm"] = {
                 **info,
-                "placed_at": start / sr,
+                "placed_at": starts[0] / sr,
+                "placements": [s / sr for s in starts],
+                "layout": layout,
                 "gain": settings.get("rhythm_gain"),
                 "used": True,
             }

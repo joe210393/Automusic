@@ -1,0 +1,17 @@
+{
+  "slot": "wave",
+  "sounds": [
+    {
+      "slot": "wave",
+      "role": "rhythm",
+      "usable": true,
+      "status": "ready"
+    },
+    {
+      "slot": "wave",
+      "role": "melody",
+      "usable": true,
+      "status": "ready"
+    }
+  ]
+}
