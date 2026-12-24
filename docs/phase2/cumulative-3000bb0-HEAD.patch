@@ -1,0 +1,3557 @@
+diff --git a/app/audio/mix_layers.py b/app/audio/mix_layers.py
+new file mode 100644
+index 0000000..242f54f
+--- /dev/null
++++ b/app/audio/mix_layers.py
+@@ -0,0 +1,388 @@
++"""
++把已選旋律／節奏素材混進乾淨底檔。
++每次從底檔重混，不疊在已混音檔上。不呼叫歌曲生成服務。
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import subprocess
++import tempfile
++from pathlib import Path
++from typing import Any, Dict, List, Optional, Tuple
++
++import numpy as np
++import soundfile as sf
++
++from app.audio.recording_layers import (
++    estimate_phrase_scale,
++    extract_clip,
++    layers_enabled,
++    load_mono,
++    rhythm_clip_from_events,
++)
++
++DEFAULT_MIX = {
++    "enabled": True,
++    "rhythm_gain": 0.26,
++    "melody_gain": 0.16,
++    "rhythm_mute": False,
++    "melody_mute": False,
++    # intro：只放一段，方便對照；background：片頭＋主歌後再放一次，避免整曲密鋪
++    "rhythm_layout": "intro",
++}
++
++
++def mix_settings(meta: Optional[dict] = None) -> dict:
++    raw = (meta or {}).get("layer_mix") if isinstance((meta or {}).get("layer_mix"), dict) else {}
++    out = dict(DEFAULT_MIX)
++    out.update({k: raw[k] for k in DEFAULT_MIX if k in raw})
++    return out
++
++
++def _ffmpeg() -> Optional[str]:
++    from app.main import find_ffmpeg
++
++    return find_ffmpeg()
++
++
++def decode_audio(path: Path) -> Tuple[np.ndarray, int]:
++    path = Path(path)
++    if path.suffix.lower() == ".wav":
++        audio, sr = sf.read(str(path), always_2d=True)
++        return np.asarray(audio, dtype=np.float32), int(sr)
++    ffmpeg = _ffmpeg()
++    if not ffmpeg:
++        raise RuntimeError("需要 ffmpeg 才能讀取成品音檔")
++    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
++    tmp.close()
++    try:
++        subprocess.run(
++            [ffmpeg, "-y", "-i", str(path), "-ac", "2", "-ar", "44100", tmp.name],
++            check=True,
++            capture_output=True,
++            timeout=120,
++        )
++        audio, sr = sf.read(tmp.name, always_2d=True)
++        return np.asarray(audio, dtype=np.float32), int(sr)
++    finally:
++        Path(tmp.name).unlink(missing_ok=True)
++
++
++def encode_mp3(wav_path: Path, mp3_path: Path) -> Path:
++    ffmpeg = _ffmpeg()
++    if not ffmpeg:
++        raise RuntimeError("需要 ffmpeg 才能輸出 MP3")
++    tmp = mp3_path.with_suffix(".tmp.mp3")
++    subprocess.run(
++        [ffmpeg, "-y", "-i", str(wav_path), "-codec:a", "libmp3lame", "-b:a", "160k", str(tmp)],
++        check=True,
++        capture_output=True,
++        timeout=120,
++    )
++    os.replace(tmp, mp3_path)
++    return mp3_path
++
++
++def _to_stereo(x: np.ndarray) -> np.ndarray:
++    if x.ndim == 1:
++        return np.stack([x, x], axis=1)
++    if x.shape[1] == 1:
++        return np.repeat(x, 2, axis=1)
++    return x[:, :2]
++
++
++def _rms_envelope(mono: np.ndarray, sr: int, hop_sec: float = 0.25) -> np.ndarray:
++    hop = max(1, int(sr * hop_sec))
++    n = int(np.ceil(len(mono) / hop))
++    env = np.zeros(n, dtype=np.float32)
++    for i in range(n):
++        frag = mono[i * hop : (i + 1) * hop]
++        env[i] = float(np.sqrt(np.mean(frag ** 2))) if frag.size else 0.0
++    return env
++
++
++def find_placement(base: np.ndarray, sr: int, clip_len: int, prefer: str) -> int:
++    """依底檔能量找有空間的位置。旋律優先人聲較弱處，節奏可放其他段落。"""
++    stereo = _to_stereo(base)
++    mono = np.mean(stereo, axis=1)
++    env = _rms_envelope(mono, sr)
++    if env.size == 0 or clip_len <= 0:
++        return 0
++    hop = max(1, int(sr * 0.25))
++    need = max(1, int(np.ceil(clip_len / hop)))
++    # 整段都要比歌短，並預留尾端 0.8 秒，避免只剩尾巴聽不到
++    max_start = max(0, len(mono) - clip_len - int(sr * 0.8))
++    if need >= len(env) or max_start <= 0:
++        return min(max_start, int(sr * 0.4))
++    start_i = 1
++    end_i = max(start_i + 1, min(len(env) - need, int(max_start / hop) + 1))
++    scores = []
++    for i in range(start_i, end_i):
++        start = i * hop
++        if start > max_start:
++            break
++        window = env[i : i + need]
++        energy = float(np.mean(window))
++        # 尾端淡出通常較靜，但不能因此把素材丟到聽不到的尾巴
++        tail_penalty = 0.0
++        if start > len(mono) * 0.82:
++            tail_penalty = 0.08
++        intro_bonus = -0.015 if prefer == "rhythm" and start < len(mono) * 0.22 else 0.0
++        scores.append((energy + tail_penalty + intro_bonus, start))
++    if not scores:
++        return min(max_start, int(sr * 0.6))
++    scores.sort()
++    if prefer == "melody":
++        return int(scores[0][1])
++    # 節奏取次佳，避免和旋律搶同一空隙
++    pick = scores[min(1, len(scores) - 1)][1]
++    return int(min(max_start, pick))
++
++
++def find_later_placement(base: np.ndarray, sr: int, clip_len: int, avoid_starts: List[int]) -> Optional[int]:
++    """在主歌之後找第二個可聽位置。只多放一次，不整曲循環。"""
++    stereo = _to_stereo(base)
++    mono = np.mean(stereo, axis=1)
++    env = _rms_envelope(mono, sr)
++    if env.size == 0 or clip_len <= 0:
++        return None
++    hop = max(1, int(sr * 0.25))
++    need = max(1, int(np.ceil(clip_len / hop)))
++    max_start = max(0, len(mono) - clip_len - int(sr * 0.8))
++    lo = int(len(mono) * 0.38)
++    hi = min(max_start, int(len(mono) * 0.72))
++    if hi <= lo:
++        return None
++    start_i = max(1, int(lo / hop))
++    end_i = max(start_i + 1, min(len(env) - need, int(hi / hop) + 1))
++    scores = []
++    for i in range(start_i, end_i):
++        start = i * hop
++        if start > hi:
++            break
++        if any(abs(start - prev) < clip_len + int(sr * 0.6) for prev in avoid_starts):
++            continue
++        window = env[i : i + need]
++        scores.append((float(np.mean(window)), start))
++    if not scores:
++        return None
++    scores.sort()
++    return int(scores[0][1])
++
++
++def _time_scale(clip: np.ndarray, scale: float) -> np.ndarray:
++    if abs(scale - 1.0) < 0.02 or clip.size < 8:
++        return clip
++    new_len = max(8, int(round(len(clip) / scale)))
++    t_old = np.linspace(0.0, 1.0, len(clip), dtype=np.float32)
++    t_new = np.linspace(0.0, 1.0, new_len, dtype=np.float32)
++    return np.interp(t_new, t_old, clip).astype(np.float32)
++
++
++def _overlay(dst: np.ndarray, clip: np.ndarray, start: int, gain: float, duck: np.ndarray) -> None:
++    if clip.size == 0 or gain <= 0:
++        return
++    end = min(len(dst), start + len(clip))
++    n = end - start
++    if n <= 0:
++        return
++    piece = clip[:n] * gain
++    duck_seg = duck[start:end]
++    for ch in range(dst.shape[1]):
++        dst[start:end, ch] += piece * duck_seg
++
++
++def _duck_curve(base: np.ndarray, sr: int) -> np.ndarray:
++    """同期底檔較響（多半有人聲）時降低素材音量。"""
++    mono = np.mean(_to_stereo(base), axis=1)
++    env = _envelope_full(mono, sr)
++    med = float(np.median(env) + 1e-6)
++    # 響的地方把素材壓到約 45%
++    curve = np.clip(1.15 - (env / (med * 2.4)), 0.42, 1.0)
++    return curve.astype(np.float32)
++
++
++def _envelope_full(x: np.ndarray, sr: int) -> np.ndarray:
++    win = max(1, int(sr * 0.03))
++    kernel = np.ones(win, dtype=np.float32) / win
++    return np.convolve(np.abs(x), kernel, mode="same")
++
++
++def _limit(mix: np.ndarray) -> np.ndarray:
++    peak = float(np.max(np.abs(mix))) if mix.size else 0.0
++    if peak > 0.98:
++        mix = mix * (0.98 / peak)
++    return mix
++
++
++def prepare_rhythm_layer(path: str, analysis: dict, song_bpm: Optional[float]) -> Tuple[np.ndarray, dict]:
++    audio, sr = load_mono(path)
++    events = analysis.get("events") or []
++    clip, start, end = rhythm_clip_from_events(audio, sr, events)
++    times = [e["time"] for e in events]
++    scale_info = estimate_phrase_scale(times, song_bpm)
++    clip = _time_scale(clip, scale_info["scale"])
++    peak = float(np.max(np.abs(clip))) if clip.size else 0.0
++    if peak > 1e-6:
++        clip = clip / peak * 0.9
++    info = {
++        "source_start": start,
++        "source_end": end,
++        "scale": scale_info,
++        "hit_count": len(events),
++        "sr": sr,
++    }
++    return clip, info
++
++
++def prepare_melody_layer(path: str, analysis: dict, song_key: Optional[str] = None) -> Tuple[np.ndarray, dict]:
++    audio, sr = load_mono(path)
++    start = float(analysis.get("clip_start") or analysis.get("start") or 0.0)
++    end = float(analysis.get("clip_end") or analysis.get("end") or (len(audio) / sr))
++    clip = extract_clip(audio, sr, start, end)
++    peak = float(np.max(np.abs(clip))) if clip.size else 0.0
++    if peak > 1e-6:
++        clip = clip / peak * 0.88
++    # 必要時整句移調：僅在有明確調名且素材中位音高距離過大時
++    shift = 0
++    notes = analysis.get("notes") or []
++    if notes and song_key:
++        mid = int(np.median([n["midi"] for n in notes]))
++        target = _key_tonic(song_key)
++        # 拉到鄰近八度，避免整句離調太遠；不做逐音修正
++        while mid + shift - target > 6:
++            shift -= 12
++        while target - (mid + shift) > 6:
++            shift += 12
++        if shift:
++            clip = _pitch_shift(clip, shift)
++    return clip, {"source_start": start, "source_end": end, "transpose": shift, "sr": sr}
++
++
++def _key_tonic(key: str) -> int:
++    names = {"C": 60, "C#": 61, "Db": 61, "D": 62, "Eb": 63, "E": 64, "F": 65, "F#": 66, "G": 67, "Ab": 68, "A": 69, "Bb": 70, "B": 71}
++    token = str(key or "C").strip().split()[0]
++    token = token.replace("min", "").replace("maj", "").replace("m", "")
++    return names.get(token, 60)
++
++
++def _pitch_shift(clip: np.ndarray, semitones: int) -> np.ndarray:
++    if semitones == 0 or clip.size < 8:
++        return clip
++    factor = 2 ** (semitones / 12.0)
++    new_len = max(8, int(round(len(clip) / factor)))
++    t_old = np.linspace(0.0, 1.0, len(clip), dtype=np.float32)
++    t_new = np.linspace(0.0, 1.0, new_len, dtype=np.float32)
++    return np.interp(t_new, t_old, clip).astype(np.float32)
++
++
++def mix_layers_onto_base(
++    base_path: Path,
++    *,
++    rhythm: Optional[dict] = None,
++    melody: Optional[dict] = None,
++    song_bpm: Optional[float] = None,
++    song_key: Optional[str] = None,
++    settings: Optional[dict] = None,
++) -> Tuple[np.ndarray, int, dict]:
++    """
++    rhythm/melody: {"path": str, "analysis": dict}
++    回傳混音、取樣率、使用紀錄。
++    """
++    settings = settings or DEFAULT_MIX
++    base, sr = decode_audio(Path(base_path))
++    base = _to_stereo(base)
++    report: Dict[str, Any] = {"rhythm": None, "melody": None, "settings": settings}
++
++    if not settings.get("enabled", True) or not layers_enabled():
++        return base, sr, {**report, "bypassed": True}
++
++    mix = np.array(base, dtype=np.float32, copy=True)
++    duck = _duck_curve(base, sr)
++    melody_start = None
++
++    if melody and not settings.get("melody_mute") and melody.get("path"):
++        analysis = melody.get("analysis") or {}
++        if analysis.get("usable"):
++            clip, info = prepare_melody_layer(melody["path"], analysis, song_key)
++            if info["sr"] != sr and clip.size:
++                clip = _resample(clip, info["sr"], sr)
++            start = find_placement(base, sr, len(clip), "melody")
++            _overlay(mix, clip, start, float(settings.get("melody_gain") or 0.3), duck)
++            melody_start = start
++            report["melody"] = {
++                **info,
++                "placed_at": start / sr,
++                "gain": settings.get("melody_gain"),
++                "used": True,
++            }
++        else:
++            report["melody"] = {"used": False, "reason": analysis.get("reason") or "旋律未採用"}
++
++    if rhythm and not settings.get("rhythm_mute") and rhythm.get("path"):
++        analysis = rhythm.get("analysis") or {}
++        if analysis.get("usable"):
++            clip, info = prepare_rhythm_layer(rhythm["path"], analysis, song_bpm)
++            if info["sr"] != sr and clip.size:
++                clip = _resample(clip, info["sr"], sr)
++            start = find_placement(base, sr, len(clip), "rhythm")
++            if melody_start is not None and abs(start - melody_start) < sr * 1.2:
++                start = min(len(base) - len(clip) - 1, melody_start + int(sr * 2.4))
++                start = max(0, start)
++            gain = float(settings.get("rhythm_gain") or 0.34)
++            starts = [start]
++            layout = str(settings.get("rhythm_layout") or "intro")
++            if layout == "background":
++                later = find_later_placement(base, sr, len(clip), starts + ([melody_start] if melody_start is not None else []))
++                if later is not None:
++                    starts.append(later)
++            for placed in starts:
++                _overlay(mix, clip, placed, gain, duck)
++            report["rhythm"] = {
++                **info,
++                "placed_at": starts[0] / sr,
++                "placements": [s / sr for s in starts],
++                "layout": layout,
++                "gain": settings.get("rhythm_gain"),
++                "used": True,
++            }
++        else:
++            report["rhythm"] = {"used": False, "reason": analysis.get("reason") or "節奏未採用"}
++
++    mix = _limit(mix)
++    return mix, sr, report
++
++
++def _resample(clip: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
++    if src_sr == dst_sr or clip.size == 0:
++        return clip
++    new_len = max(1, int(round(len(clip) * dst_sr / src_sr)))
++    t_old = np.linspace(0.0, 1.0, len(clip), dtype=np.float32)
++    t_new = np.linspace(0.0, 1.0, new_len, dtype=np.float32)
++    return np.interp(t_new, t_old, clip).astype(np.float32)
++
++
++def mix_key(base_path: Path, materials: List[dict], settings: dict) -> str:
++    h = hashlib.sha256()
++    h.update(str(base_path).encode())
++    if Path(base_path).exists():
++        st = Path(base_path).stat()
++        h.update(f"{st.st_mtime_ns}:{st.st_size}".encode())
++    h.update(json.dumps(settings, sort_keys=True).encode())
++    for m in materials:
++        h.update(json.dumps({k: m.get(k) for k in ("slot", "role", "filename", "version")}, sort_keys=True).encode())
++    return h.hexdigest()[:16]
++
++
++def write_mix_atomic(mix: np.ndarray, sr: int, dest_mp3: Path) -> Path:
++    dest_mp3 = Path(dest_mp3)
++    dest_mp3.parent.mkdir(parents=True, exist_ok=True)
++    tmp_wav = dest_mp3.with_suffix(".mix.tmp.wav")
++    sf.write(str(tmp_wav), mix, sr)
++    try:
++        encode_mp3(tmp_wav, dest_mp3)
++    finally:
++        tmp_wav.unlink(missing_ok=True)
++    return dest_mp3
+diff --git a/app/audio/recording_layers.py b/app/audio/recording_layers.py
+new file mode 100644
+index 0000000..fef3c50
+--- /dev/null
++++ b/app/audio/recording_layers.py
+@@ -0,0 +1,341 @@
++"""
++旋律／節奏收音分析：保留原始起音、間隔、停頓與強弱。
++不補造缺失的音，不以預設鼓點取代現場節奏。
++"""
++from __future__ import annotations
++
++from typing import Any, Dict, List, Optional, Tuple
++
++import numpy as np
++import soundfile as sf
++
++ANALYSIS_VERSION = "layers-v1"
++
++
++def layers_enabled() -> bool:
++    import os
++
++    return os.getenv("JOURNEY_RECORDING_LAYERS", "1").strip().lower() in ("1", "true", "yes")
++
++
++def load_mono(path: str) -> Tuple[np.ndarray, int]:
++    audio, sr = sf.read(path, always_2d=False)
++    audio = np.asarray(audio, dtype=np.float32)
++    if audio.ndim > 1:
++        audio = np.mean(audio, axis=1)
++    return audio, int(sr)
++
++
++def _envelope(x: np.ndarray, sr: int, win_ms: float = 8.0) -> np.ndarray:
++    win = max(1, int(sr * win_ms / 1000.0))
++    kernel = np.ones(win, dtype=np.float32) / win
++    return np.convolve(np.abs(x), kernel, mode="same")
++
++
++def detect_rhythm_events(audio: np.ndarray, sr: int) -> Dict[str, Any]:
++    """偵測敲擊起音、相對強度、衰減與底噪。合併同一擊回音，保留連擊與長停頓。"""
++    x = np.asarray(audio, dtype=np.float32)
++    if x.size == 0:
++        return {"usable": False, "reason": "錄音是空的", "events": [], "noise_floor": 0.0}
++
++    env = _envelope(x, sr)
++    peak = float(np.max(env)) if env.size else 0.0
++    if peak < 1e-4:
++        return {"usable": False, "reason": "錄音接近靜音", "events": [], "noise_floor": peak}
++
++    noise = float(np.percentile(env, 20))
++    thresh = max(noise * 4.0, peak * 0.18, 0.01)
++    min_gap = int(sr * 0.055)  # 合併回音，仍保留連擊
++    events: List[Dict[str, float]] = []
++    i = 1
++    n = len(env)
++    while i < n - 1:
++        if env[i] >= thresh and env[i] >= env[i - 1] and env[i] >= env[i + 1]:
++            start = i
++            # 往前找起音點
++            while start > 0 and env[start] > thresh * 0.45:
++                start -= 1
++            end = i
++            decay_level = env[i] * 0.25
++            while end < n - 1 and env[end] > decay_level:
++                end += 1
++            strength = float(env[i])
++            rel = strength / peak
++            if not events or (start - int(events[-1]["sample"])) >= min_gap:
++                events.append(
++                    {
++                        "time": start / sr,
++                        "sample": float(start),
++                        "strength": strength,
++                        "rel_strength": rel,
++                        "decay_sec": max(0.02, (end - start) / sr),
++                    }
++                )
++            elif strength > events[-1]["strength"]:
++                events[-1] = {
++                    "time": start / sr,
++                    "sample": float(start),
++                    "strength": strength,
++                    "rel_strength": rel,
++                    "decay_sec": max(0.02, (end - start) / sr),
++                }
++            i += min_gap
++            continue
++        i += 1
++
++    if len(events) < 2:
++        return {
++            "usable": False,
++            "reason": "敲擊太少或太不清楚，請再錄一段有停頓的節奏",
++            "events": events,
++            "noise_floor": noise,
++        }
++
++    # 語音／持續噪音：過長能量平台且起音少
++    voiced_ratio = float(np.mean(env > thresh * 0.6))
++    if voiced_ratio > 0.55 and len(events) < 4:
++        return {
++            "usable": False,
++            "reason": "比較像持續說話或環境聲，不像清楚的敲擊",
++            "events": events,
++            "noise_floor": noise,
++        }
++
++    return {
++        "usable": True,
++        "reason": "",
++        "events": events,
++        "noise_floor": noise,
++        "peak": peak,
++        "duration": len(x) / sr,
++    }
++
++
++def _zero_crossing_rate(x: np.ndarray) -> float:
++    if x.size < 2:
++        return 0.0
++    return float(np.mean(np.abs(np.diff(np.signbit(x).astype(np.float32)))))
++
++
++def speech_risk(audio: np.ndarray, sr: int) -> Dict[str, Any]:
++    """粗估是否夾雜可辨識談話。無法安全分離時應略過。"""
++    x = np.asarray(audio, dtype=np.float32)
++    if x.size < sr // 5:
++        return {"risk": False, "score": 0.0}
++    # 語音常有中等過零率與持續能量；敲擊過零率較不穩、能量較稀疏
++    frame = int(sr * 0.03)
++    hop = int(sr * 0.015)
++    zcrs = []
++    energies = []
++    for i in range(0, max(1, len(x) - frame), hop):
++        frag = x[i : i + frame]
++        zcrs.append(_zero_crossing_rate(frag))
++        energies.append(float(np.mean(frag ** 2)))
++    z = np.array(zcrs)
++    e = np.array(energies)
++    floor = float(np.percentile(e, 10))
++    peak_e = float(np.max(e)) if e.size else 0.0
++    # 敲擊有明顯動態；持續談話能量接近持平，不能再用中位數倍數當活躍門檻
++    if peak_e > max(floor * 8.0, 1e-5):
++        active = e > max(floor * 4.0, peak_e * 0.08, 1e-5)
++    else:
++        active = e > max(floor * 0.55, 1e-5)
++    if not np.any(active):
++        return {"risk": False, "undetermined": False, "score": 0.0, "active_ratio": 0.0}
++    z_act = z[active]
++    # 談話：活躍段過零率集中在語音帶，且活躍比例高
++    mid_z = float(np.mean((z_act > 0.04) & (z_act < 0.22)))
++    active_ratio = float(np.mean(active))
++    score = mid_z * 0.7 + min(1.0, active_ratio) * 0.3
++    risk = score >= 0.62 and active_ratio >= 0.35
++    # 無法判定時也預設略過，避免把談話放進成品
++    undetermined = (not risk) and score >= 0.42 and active_ratio >= 0.22
++    return {
++        "risk": risk,
++        "undetermined": undetermined,
++        "score": score,
++        "active_ratio": active_ratio,
++    }
++
++
++def speech_should_skip(speech: Optional[dict]) -> bool:
++    info = speech or {}
++    return bool(info.get("risk") or info.get("undetermined"))
++
++
++def between_hit_gap_rms(audio: np.ndarray, sr: int, events: List[dict]) -> float:
++    """敲擊空隙的 RMS。乾淨敲擊接近靜音；夾雜談話會明顯升高。"""
++    x = np.asarray(audio, dtype=np.float32)
++    if x.size == 0 or sr <= 0:
++        return 0.0
++    mask = np.ones(len(x), dtype=bool)
++    for ev in events or []:
++        center = int(float(ev.get("time") or 0) * sr)
++        a = max(0, center - int(0.04 * sr))
++        b = min(len(x), center + int(0.18 * sr))
++        mask[a:b] = False
++    gap = x[mask]
++    if gap.size < sr // 8:
++        return 0.0
++    return float(np.sqrt(np.mean(gap ** 2)))
++
++
++def detect_melody_phrase(audio: np.ndarray, sr: int) -> Dict[str, Any]:
++    """選取連續、可辨認的短句。音高不穩或只有噪音時不猜旋律。"""
++    from app.audio.extract_notes import extract_notes_from_audio
++    import tempfile
++    from pathlib import Path
++
++    x = np.asarray(audio, dtype=np.float32)
++    duration = len(x) / sr if sr else 0.0
++    if duration < 0.4:
++        return {"usable": False, "reason": "旋律太短", "notes": []}
++
++    speech = speech_risk(x, sr)
++    # 寫暫存給既有單音偵測
++    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
++    tmp.close()
++    try:
++        sf.write(tmp.name, x, sr)
++        extracted = extract_notes_from_audio(tmp.name)
++    finally:
++        Path(tmp.name).unlink(missing_ok=True)
++
++    notes = [n for n in extracted.get("notes") or [] if n["end"] - n["start"] >= 0.08]
++    # extract_notes 在完全沒音時會塞一個預設 C4，必須擋掉
++    if len(notes) == 1 and notes[0]["midi"] == 60 and notes[0]["start"] <= 0.02:
++        rms = float(np.sqrt(np.mean(x ** 2)))
++        if rms < 0.02:
++            notes = []
++
++    if len(notes) < 2:
++        return {"usable": False, "reason": "沒有聽出清楚的音高起伏，請再錄一小段", "notes": notes}
++
++    pitches = [n["midi"] for n in notes]
++    span = max(pitches) - min(pitches)
++    # 單音反覆且幾乎無起伏：不像旋律短句
++    if span < 1 and len(notes) < 4:
++        return {"usable": False, "reason": "音高太平，聽不出旋律走向", "notes": notes}
++
++    # 相鄰音跳動過大且雜亂 → 不穩
++    jumps = [abs(pitches[i] - pitches[i - 1]) for i in range(1, len(pitches))]
++    if jumps and float(np.median(jumps)) > 9:
++        return {"usable": False, "reason": "音高不穩，請再錄乾淨一點的短句", "notes": notes}
++
++    start = float(notes[0]["start"])
++    end = float(notes[-1]["end"])
++    rest_count = 0
++    for a, b in zip(notes, notes[1:]):
++        if b["start"] - a["end"] >= 0.12:
++            rest_count += 1
++
++    if speech_should_skip(speech):
++        reason = (
++            "疑似夾雜談話，無法安全分離，已略過這段旋律"
++            if speech.get("risk")
++            else "無法判定是否夾雜談話，已先略過這段旋律"
++        )
++        return {
++            "usable": False,
++            "reason": reason,
++            "notes": notes,
++            "speech": speech,
++        }
++
++    return {
++        "usable": True,
++        "reason": "",
++        "notes": notes,
++        "start": max(0.0, start - 0.02),
++        "end": min(duration, end + 0.04),
++        "pitch_span": span,
++        "rest_count": rest_count,
++        "speech": speech,
++        "duration": duration,
++    }
++
++
++def extract_clip(audio: np.ndarray, sr: int, start: float, end: float, fade_ms: float = 8.0) -> np.ndarray:
++    a = max(0, int(start * sr))
++    b = min(len(audio), int(end * sr))
++    clip = np.array(audio[a:b], dtype=np.float32)
++    if clip.size == 0:
++        return clip
++    fade = min(len(clip) // 3, max(1, int(sr * fade_ms / 1000.0)))
++    ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
++    clip[:fade] *= ramp
++    clip[-fade:] *= ramp[::-1]
++    return clip
++
++
++def rhythm_clip_from_events(audio: np.ndarray, sr: int, events: List[dict]) -> Tuple[np.ndarray, float, float]:
++    if not events:
++        return np.zeros(0, dtype=np.float32), 0.0, 0.0
++    start = max(0.0, events[0]["time"] - 0.012)
++    last = events[-1]
++    end = min(len(audio) / sr, last["time"] + max(0.08, last.get("decay_sec", 0.08)) + 0.02)
++    return extract_clip(audio, sr, start, end), start, end
++
++
++def estimate_phrase_scale(event_times: List[float], song_bpm: Optional[float]) -> Dict[str, Any]:
++    """整句等比例對齊成品速度；估不到穩定速度則保留原間距。"""
++    if len(event_times) < 3 or not song_bpm:
++        return {"scale": 1.0, "reliable": False, "phrase_bpm": None}
++    iois = np.diff(np.array(event_times, dtype=np.float64))
++    iois = iois[iois > 0.05]
++    if iois.size == 0:
++        return {"scale": 1.0, "reliable": False, "phrase_bpm": None}
++    med = float(np.median(iois))
++    if med <= 0:
++        return {"scale": 1.0, "reliable": False, "phrase_bpm": None}
++    # 若間隔變異過大，視為自由節奏
++    cv = float(np.std(iois) / med)
++    phrase_bpm = 60.0 / med
++    while phrase_bpm > 160:
++        phrase_bpm /= 2.0
++    while phrase_bpm < 55:
++        phrase_bpm *= 2.0
++    if cv > 0.38:
++        return {"scale": 1.0, "reliable": False, "phrase_bpm": phrase_bpm, "cv": cv}
++    scale = float(phrase_bpm / float(song_bpm))
++    scale = max(0.72, min(1.35, scale))
++    return {"scale": scale, "reliable": True, "phrase_bpm": phrase_bpm, "cv": cv}
++
++
++def analyze_file(path: str, role: str) -> Dict[str, Any]:
++    audio, sr = load_mono(path)
++    speech = speech_risk(audio, sr)
++    base = {
++        "analysis_version": ANALYSIS_VERSION,
++        "role": role,
++        "sample_rate": sr,
++        "duration": len(audio) / sr if sr else 0.0,
++        "speech": speech,
++    }
++    if role == "rhythm":
++        det = detect_rhythm_events(audio, sr)
++        clip, start, end = rhythm_clip_from_events(audio, sr, det.get("events") or [])
++        usable = bool(det.get("usable"))
++        reason = det.get("reason") or ""
++        gap_rms = between_hit_gap_rms(audio, sr, det.get("events") or [])
++        speech = {**speech, "gap_rms": gap_rms}
++        if usable and (speech_should_skip(speech) or gap_rms >= 0.025):
++            usable = False
++            if speech.get("risk") or gap_rms >= 0.025:
++                reason = "疑似夾雜談話，無法安全分離，已略過這段節奏"
++            else:
++                reason = "無法判定是否夾雜談話，已先略過這段節奏"
++        return {
++            **base,
++            **det,
++            "speech": speech,
++            "usable": usable,
++            "reason": reason,
++            "clip_start": start,
++            "clip_end": end,
++            "clip_samples": int(len(clip)),
++        }
++    if role == "melody":
++        det = detect_melody_phrase(audio, sr)
++        return {**base, **det, "clip_start": det.get("start"), "clip_end": det.get("end")}
++    return {**base, "usable": False, "reason": "未知角色"}
+diff --git a/app/journey/layers.py b/app/journey/layers.py
+new file mode 100644
+index 0000000..d7b974e
+--- /dev/null
++++ b/app/journey/layers.py
+@@ -0,0 +1,336 @@
++"""旅程雙軌素材：角色、分析快取、混音套用。"""
++from __future__ import annotations
++
++import os
++import shutil
++from pathlib import Path
++from typing import Any, Dict, List, Optional, Tuple
++
++from app.audio.mix_layers import mix_key, mix_layers_onto_base, mix_settings, write_mix_atomic
++from app.audio.recording_layers import ANALYSIS_VERSION, analyze_file, layers_enabled
++from app.journey import store
++
++ROLE_MELODY = "melody"
++ROLE_RHYTHM = "rhythm"
++VALID_ROLES = {ROLE_MELODY, ROLE_RHYTHM}
++
++
++def sound_filename(slot: str, role: Optional[str]) -> str:
++    if role in VALID_ROLES:
++        return f"{slot}-{role}.wav"
++    return f"{slot}.wav"
++
++
++def sound_key(slot: str, role: Optional[str]) -> Tuple[str, str]:
++    return str(slot), str(role or "")
++
++
++def find_sound(meta: dict, slot: str, role: Optional[str] = None) -> Optional[dict]:
++    want = sound_key(slot, role)
++    for s in meta.get("sounds") or []:
++        if not isinstance(s, dict):
++            continue
++        if sound_key(s.get("slot"), s.get("role")) == want:
++            return s
++    return None
++
++
++def replace_sound_entry(meta: dict, entry: dict) -> None:
++    key = sound_key(entry.get("slot"), entry.get("role"))
++    keep = []
++    for s in meta.get("sounds") or []:
++        if not isinstance(s, dict):
++            continue
++        if sound_key(s.get("slot"), s.get("role")) == key:
++            continue
++        keep.append(s)
++    keep.append(entry)
++    meta["sounds"] = keep
++
++
++def bump_layers_version(meta: dict) -> int:
++    ver = int(meta.get("layers_version") or 0) + 1
++    meta["layers_version"] = ver
++    meta["layer_mix_cache"] = None
++    return ver
++
++
++def analyze_sound_entry(journey_id: str, entry: dict) -> dict:
++    role = entry.get("role")
++    path = store.sounds_dir(journey_id) / entry["filename"]
++    if role not in VALID_ROLES:
++        entry["usable"] = True
++        entry["status"] = "legacy"
++        entry["skip_reason"] = ""
++        return entry
++    if not path.exists():
++        entry["usable"] = False
++        entry["status"] = "missing"
++        entry["skip_reason"] = "找不到錄音檔"
++        return entry
++    try:
++        analysis = analyze_file(str(path), role)
++    except Exception as e:
++        entry["usable"] = False
++        entry["status"] = "error"
++        entry["skip_reason"] = "分析失敗，已保留原錄音"
++        entry["analysis_error"] = str(e)[:200]
++        return entry
++    entry["analysis"] = {
++        "analysis_version": analysis.get("analysis_version"),
++        "usable": analysis.get("usable"),
++        "reason": analysis.get("reason") or "",
++        "clip_start": analysis.get("clip_start"),
++        "clip_end": analysis.get("clip_end"),
++        "events": [
++            {
++                "time": ev.get("time"),
++                "rel_strength": ev.get("rel_strength"),
++                "decay_sec": ev.get("decay_sec"),
++            }
++            for ev in (analysis.get("events") or [])
++        ]
++        if role == ROLE_RHYTHM
++        else None,
++        "notes": analysis.get("notes") if role == ROLE_MELODY else None,
++        "speech": analysis.get("speech"),
++    }
++    entry["analysis_version"] = ANALYSIS_VERSION
++    entry["usable"] = bool(analysis.get("usable"))
++    entry["status"] = "ready" if entry["usable"] else "skipped"
++    entry["skip_reason"] = "" if entry["usable"] else (analysis.get("reason") or "未採用")
++    entry["clip_start"] = analysis.get("clip_start")
++    entry["clip_end"] = analysis.get("clip_end")
++    return entry
++
++
++def pick_role_material(meta: dict, role: str) -> Optional[dict]:
++    chosen = None
++    chosen_ver = -1
++    for s in meta.get("sounds") or []:
++        if not isinstance(s, dict):
++            continue
++        if s.get("role") != role:
++            continue
++        if s.get("usable") is False:
++            continue
++        path = store.sounds_dir(meta["id"]) / s.get("filename", "")
++        if not path.exists():
++            continue
++        ver = int(s.get("version") or 0)
++        if ver >= chosen_ver:
++            chosen = s
++            chosen_ver = ver
++    return chosen
++
++
++def skip_sound_role(meta: dict, slot: str, role: str) -> Optional[dict]:
++    entry = find_sound(meta, slot, role)
++    if not entry:
++        return None
++    entry["usable"] = False
++    entry["status"] = "skipped"
++    entry["user_excluded"] = True
++    entry["skip_reason"] = "已依你的選擇略過這軌，不會放進歌曲"
++    bump_layers_version(meta)
++    return entry
++
++
++def merge_live_layer_state(meta: dict) -> dict:
++    """背景工作結束前改讀磁碟上最新收音，避免舊工作覆寫重錄結果。"""
++    try:
++        disk = store.load_meta(meta["id"])
++    except (FileNotFoundError, ValueError):
++        return meta
++    for key in ("sounds", "layers_version", "layer_mix", "layer_mix_cache", "layer_mix_report", "layer_status"):
++        if key in disk:
++            meta[key] = disk[key]
++    return meta
++
++
++def ensure_clean_base(out_dir: Path, mixed_name: str) -> Path:
++    """只在尚未有底檔時，把目前檔視為乾淨來源備份。呼叫端必須保證此時尚未混音。"""
++    mixed_path = Path(out_dir) / mixed_name
++    base_path = Path(out_dir) / f"{mixed_path.stem}.base{mixed_path.suffix}"
++    if mixed_path.exists() and not base_path.exists():
++        shutil.copy2(mixed_path, base_path)
++    return base_path
++
++
++def material_for_compose(meta: dict) -> Optional[Path]:
++    """旋律生成優先用旋律軌，否則舊素材，再否則節奏軌。"""
++    jid = meta["id"]
++    order = []
++    for s in meta.get("sounds") or []:
++        if isinstance(s, dict) and s.get("role") == ROLE_MELODY:
++            order.append(s)
++    for s in meta.get("sounds") or []:
++        if isinstance(s, dict) and not s.get("role"):
++            order.append(s)
++    for s in meta.get("sounds") or []:
++        if isinstance(s, dict) and s.get("role") == ROLE_RHYTHM:
++            order.append(s)
++    for s in order:
++        p = store.sounds_dir(jid) / s.get("filename", "")
++        if p.exists():
++            return p
++    return None
++
++
++def public_layer_status(meta: dict) -> dict:
++    rhythm = pick_role_material(meta, ROLE_RHYTHM)
++    melody = pick_role_material(meta, ROLE_MELODY)
++    skipped = []
++    for s in meta.get("sounds") or []:
++        if isinstance(s, dict) and s.get("role") in VALID_ROLES and not s.get("usable"):
++            skipped.append(
++                {
++                    "slot": s.get("slot"),
++                    "role": s.get("role"),
++                    "reason": s.get("skip_reason") or "未採用",
++                }
++            )
++    return {
++        "enabled": layers_enabled(),
++        "rhythm": "已加入" if rhythm else ("未採用" if any(x.get("role") == ROLE_RHYTHM for x in (meta.get("sounds") or []) if isinstance(x, dict)) else "未錄"),
++        "melody": "已加入" if melody else ("未採用" if any(x.get("role") == ROLE_MELODY for x in (meta.get("sounds") or []) if isinstance(x, dict)) else "未錄"),
++        "skipped": skipped,
++        "mix": mix_settings(meta),
++    }
++
++
++def apply_layers_to_output(meta: dict, mixed_name: str, *, kind: str) -> dict:
++    """
++    從乾淨底檔混一次。mixed_name 是對外檔名（如 final.mp3）。
++    底檔存成 {stem}.base{suffix}。
++    """
++    if not layers_enabled() or not mix_settings(meta).get("enabled", True):
++        return meta
++
++    out_dir = store.output_dir(meta["id"])
++    mixed_path = out_dir / mixed_name
++    if not mixed_path.exists():
++        return meta
++
++    stem = mixed_path.stem
++    suffix = mixed_path.suffix
++    base_name = f"{stem}.base{suffix}"
++    base_path = out_dir / base_name
++
++    cache = meta.get("layer_mix_cache") if isinstance(meta.get("layer_mix_cache"), dict) else {}
++    settings = mix_settings(meta)
++    rhythm_s = pick_role_material(meta, ROLE_RHYTHM)
++    melody_s = pick_role_material(meta, ROLE_MELODY)
++    materials = [m for m in (rhythm_s, melody_s) if m]
++
++    # 若混音功能開但沒有可用雙軌：有底檔就還原，避免略過後仍留舊混音
++    if not materials:
++        if base_path.exists():
++            shutil.copy2(base_path, mixed_path)
++        elif mixed_path.exists():
++            shutil.copy2(mixed_path, base_path)
++        cache.pop(kind, None)
++        meta["layer_mix_cache"] = cache or None
++        meta["layer_status"] = public_layer_status(meta)
++        return meta
++
++    # 第一次：目前檔就是乾淨底檔。若已混過卻沒有底檔，拒絕把混音檔當來源。
++    if not base_path.exists():
++        if cache.get(kind):
++            print("[journey] missing clean base after mix; keep current file")
++            meta["layer_mix_error"] = "找不到乾淨底檔，已保留目前成品"
++            return meta
++        shutil.copy2(mixed_path, base_path)
++
++    key = mix_key(
++        base_path,
++        [
++            {
++                "slot": m.get("slot"),
++                "role": m.get("role"),
++                "filename": m.get("filename"),
++                "version": m.get("version"),
++                "usable": m.get("usable"),
++                "clip_start": m.get("clip_start"),
++                "clip_end": m.get("clip_end"),
++                "user_excluded": m.get("user_excluded"),
++            }
++            for m in materials
++        ],
++        settings,
++    )
++    cache_id = f"{kind}:{key}"
++    if cache.get(kind) == cache_id and mixed_path.exists():
++        return meta
++
++    rhythm = None
++    melody = None
++    if rhythm_s:
++        rhythm = {
++            "path": str(store.sounds_dir(meta["id"]) / rhythm_s["filename"]),
++            "analysis": (rhythm_s.get("analysis") or {"usable": rhythm_s.get("usable")}),
++        }
++        if rhythm_s.get("analysis"):
++            rhythm["analysis"] = {**rhythm_s["analysis"], "usable": rhythm_s.get("usable")}
++    if melody_s:
++        melody = {
++            "path": str(store.sounds_dir(meta["id"]) / melody_s["filename"]),
++            "analysis": melody_s.get("analysis") or {"usable": melody_s.get("usable")},
++        }
++        if melody_s.get("analysis"):
++            melody["analysis"] = {**melody_s["analysis"], "usable": melody_s.get("usable")}
++
++    try:
++        mix, sr, report = mix_layers_onto_base(
++            base_path,
++            rhythm=rhythm,
++            melody=melody,
++            song_bpm=meta.get("bpm"),
++            song_key=meta.get("key"),
++            settings=settings,
++        )
++        write_mix_atomic(mix, sr, mixed_path)
++        cache[kind] = cache_id
++        meta["layer_mix_cache"] = cache
++        meta["layer_mix_report"] = report
++        meta["layer_status"] = public_layer_status(meta)
++    except Exception as e:
++        print(f"[journey] layer mix failed, keep base: {e}")
++        shutil.copy2(base_path, mixed_path)
++        meta["layer_mix_error"] = "後製未完成，已保留原版"
++        meta["layer_status"] = {**public_layer_status(meta), "error": "後製未完成，已保留原版"}
++    return meta
++
++
++def restore_base_outputs(meta: dict) -> dict:
++    """關閉功能或重混前，把對外檔還原成底檔。"""
++    out_dir = store.output_dir(meta["id"])
++    for name in filter(None, [meta.get("preview_file"), meta.get("final_file"), meta.get("final_voice_file")]):
++        mixed = out_dir / name
++        base = out_dir / f"{Path(name).stem}.base{Path(name).suffix}"
++        if base.exists():
++            shutil.copy2(base, mixed)
++    for c in meta.get("final_candidates") or []:
++        name = c.get("file")
++        if not name:
++            continue
++        mixed = out_dir / name
++        base = out_dir / f"{Path(name).stem}.base{Path(name).suffix}"
++        if base.exists():
++            shutil.copy2(base, mixed)
++    meta["layer_mix_cache"] = None
++    return meta
++
++
++def remix_existing_outputs(meta: dict) -> dict:
++    if meta.get("preview_file"):
++        apply_layers_to_output(meta, meta["preview_file"], kind="preview")
++    for c in meta.get("final_candidates") or []:
++        if c.get("file"):
++            apply_layers_to_output(meta, c["file"], kind=f"candidate-{c.get('id')}")
++    if meta.get("final_file"):
++        # 若 final 是某候選的複本，仍從自己的 base 混，避免疊兩次：final.base 應在第一次混前備份
++        apply_layers_to_output(meta, meta["final_file"], kind="final")
++    if meta.get("final_voice_file"):
++        apply_layers_to_output(meta, meta["final_voice_file"], kind="final-voice")
++    return meta
+diff --git a/app/journey/router.py b/app/journey/router.py
+index ea9448b..c2b99d9 100644
+--- a/app/journey/router.py
++++ b/app/journey/router.py
+@@ -15,6 +15,18 @@ from app.content.loader import list_destinations, load_destination, resolve_engi
+ from app.journey import music_queue
+ from app.journey import store
+ from app.journey import service
++from app.journey.layers import (
++    VALID_ROLES,
++    analyze_sound_entry,
++    bump_layers_version,
++    find_sound,
++    remix_existing_outputs,
++    replace_sound_entry,
++    restore_base_outputs,
++    skip_sound_role,
++    sound_filename,
++)
++from app.audio.mix_layers import mix_settings
+ from app.ops import accounts as ops_accounts
+ 
+ router = APIRouter(tags=["journey"])
+@@ -92,6 +104,15 @@ class PickFinalBody(BaseModel):
+     choice: str = Field(..., description="candidate id：a / b，或 0 / 1")
+ 
+ 
++class LayerMixBody(BaseModel):
++    enabled: Optional[bool] = None
++    rhythm_gain: Optional[float] = None
++    melody_gain: Optional[float] = None
++    rhythm_mute: Optional[bool] = None
++    melody_mute: Optional[bool] = None
++    rhythm_layout: Optional[str] = None
++
++
+ def _meta_or_404(journey_id: str) -> dict:
+     try:
+         return store.load_meta(journey_id)
+@@ -194,8 +215,12 @@ def create_journey(
+ 
+ 
+ @router.get("/api/journey/{journey_id}")
+-def get_journey(journey_id: str):
++def get_journey(
++    journey_id: str,
++    x_account_token: Optional[str] = Header(None),
++):
+     meta = _meta_or_404(journey_id)
++    _require_journey_owner(meta, x_account_token)
+     if meta.get("status") != "finalizing":
+         return meta
+     if music_queue.contains(journey_id):
+@@ -327,6 +352,38 @@ def get_journey_sound(
+     return FileResponse(path, media_type=media, filename=filename)
+ 
+ 
++@router.get("/api/journey/{journey_id}/sounds/{filename}/extract")
++def get_journey_sound_extract(
++    journey_id: str,
++    filename: str,
++    x_account_token: Optional[str] = Header(None),
++):
++    """只回傳擷取後的短句，不公開整段原檔給分享頁。"""
++    meta = _meta_or_404(journey_id)
++    _require_journey_owner(meta, x_account_token)
++    if "/" in filename or "\\" in filename or filename.startswith("."):
++        raise HTTPException(status_code=400, detail="檔名無效")
++    entry = next((s for s in (meta.get("sounds") or []) if s.get("filename") == filename), None)
++    if not entry:
++        raise HTTPException(status_code=404, detail="找不到錄音")
++    src = store.sounds_dir(journey_id) / filename
++    if not src.exists():
++        raise HTTPException(status_code=404, detail="找不到錄音")
++    start = entry.get("clip_start")
++    end = entry.get("clip_end")
++    if start is None or end is None or not entry.get("usable"):
++        raise HTTPException(status_code=409, detail=entry.get("skip_reason") or "這段沒有可試聽的擷取結果")
++    from app.audio.recording_layers import extract_clip, load_mono
++    import soundfile as sf
++    import tempfile
++
++    audio, sr = load_mono(str(src))
++    clip = extract_clip(audio, sr, float(start), float(end))
++    extract_path = store.sounds_dir(journey_id) / f"extract-{filename}"
++    sf.write(str(extract_path), clip, sr)
++    return FileResponse(extract_path, media_type="audio/wav", filename=f"extract-{filename}")
++
++
+ @router.post("/api/journey/{journey_id}/route")
+ def set_route(journey_id: str, route_id: str = Form(...)):
+     meta = _meta_or_404(journey_id)
+@@ -334,6 +391,8 @@ def set_route(journey_id: str, route_id: str = Form(...)):
+     routes = {r["id"]: r for r in (dest or {}).get("routes", [])}
+     if route_id not in routes:
+         raise HTTPException(status_code=400, detail="路線不存在")
++    if meta.get("route_id") and meta.get("route_id") != route_id:
++        bump_layers_version(meta)
+     meta["route_id"] = route_id
+     meta["status"] = "route"
+     store.save_meta(journey_id, meta)
+@@ -345,35 +404,81 @@ async def upload_sound(
+     journey_id: str,
+     file: UploadFile = File(...),
+     slot: str = Form("sound"),
++    role: Optional[str] = Form(None),
++    label: Optional[str] = Form(None),
++    x_account_token: Optional[str] = Header(None),
+ ):
+     meta = _meta_or_404(journey_id)
++    _require_journey_owner(meta, x_account_token)
+     if not SAFE_SLOT.match(slot):
+         raise HTTPException(status_code=400, detail="slot 不合法")
++    role_val = (role or "").strip().lower() or None
++    if role_val and role_val not in VALID_ROLES:
++        raise HTTPException(status_code=400, detail="role 只能是 melody 或 rhythm")
+     content = await file.read()
+     if len(content) < 2000:
+         raise HTTPException(status_code=400, detail="錄音太短，請再試一次")
+     if len(content) > 25 * 1024 * 1024:
+         raise HTTPException(status_code=400, detail="檔案太大")
+ 
+-    filename = f"{slot}.wav"
+-    path = store.sounds_dir(journey_id) / filename
+-    path.write_bytes(content)
++    filename = sound_filename(slot, role_val)
++    sounds_dir = store.sounds_dir(journey_id)
++    tmp_path = sounds_dir / f".{filename}.uploading"
++    final_path = sounds_dir / filename
++    tmp_path.write_bytes(content)
+ 
+-    sounds = [s for s in meta.get("sounds", []) if s.get("slot") != slot]
+-    sounds.append({"slot": slot, "filename": filename, "label": slot})
+-    meta["sounds"] = sounds
+-    meta["status"] = "collecting"
++    entry = {
++        "slot": slot,
++        "filename": filename,
++        "label": (label or slot)[:40],
++        "role": role_val,
++        "version": int(meta.get("layers_version") or 0) + 1,
++        "source": "tourist-upload",
++    }
++    if role_val:
++        analyzed = analyze_sound_entry(journey_id, {**entry, "filename": tmp_path.name})
++        entry.update({k: analyzed.get(k) for k in ("analysis", "analysis_version", "usable", "status", "skip_reason", "clip_start", "clip_end")})
++
++    # 上傳成功才替換舊檔；失敗則保留舊檔與舊分析
++    os_replace = __import__("os").replace
++    try:
++        os_replace(tmp_path, final_path)
++    except Exception:
++        tmp_path.unlink(missing_ok=True)
++        raise HTTPException(status_code=500, detail="錄音保存失敗，已保留上一版")
++    old = find_sound(meta, slot, role_val)
++    if old and old.get("filename") and old.get("filename") != filename:
++        try:
++            (sounds_dir / old["filename"]).unlink(missing_ok=True)
++        except Exception:
++            pass
++    replace_sound_entry(meta, entry)
++    bump_layers_version(meta)
++    if meta.get("final_file") or meta.get("preview_file") or meta.get("final_voice_file") or meta.get("final_candidates"):
++        remix_existing_outputs(meta)
++    meta["status"] = meta.get("status") if meta.get("status") in ("done", "preview", "choosing") else "collecting"
+     store.save_meta(journey_id, meta)
+-    return {"ok": True, "sounds": sounds}
++    return {"ok": True, "sounds": meta.get("sounds") or [], "sound": entry}
+ 
+ 
+ @router.delete("/api/journey/{journey_id}/sounds/{slot}")
+-def delete_sound(journey_id: str, slot: str):
++def delete_sound(
++    journey_id: str,
++    slot: str,
++    role: Optional[str] = None,
++    x_account_token: Optional[str] = Header(None),
++):
+     meta = _meta_or_404(journey_id)
++    _require_journey_owner(meta, x_account_token)
++    role_val = (role or "").strip().lower() or None
++    if role_val and role_val not in VALID_ROLES:
++        raise HTTPException(status_code=400, detail="role 只能是 melody 或 rhythm")
+     sounds = meta.get("sounds", [])
+     keep = []
+     for s in sounds:
+-        if s.get("slot") == slot:
++        same_slot = s.get("slot") == slot
++        same_role = (not role_val) or ((s.get("role") or None) == role_val)
++        if same_slot and same_role:
+             try:
+                 (store.sounds_dir(journey_id) / s["filename"]).unlink(missing_ok=True)
+             except Exception:
+@@ -381,10 +486,80 @@ def delete_sound(journey_id: str, slot: str):
+         else:
+             keep.append(s)
+     meta["sounds"] = keep
++    bump_layers_version(meta)
++    if meta.get("final_file") or meta.get("preview_file") or meta.get("final_voice_file") or meta.get("final_candidates"):
++        remix_existing_outputs(meta)
+     store.save_meta(journey_id, meta)
+     return {"ok": True, "sounds": keep}
+ 
+ 
++@router.post("/api/journey/{journey_id}/sounds/{slot}/skip")
++def skip_sound(
++    journey_id: str,
++    slot: str,
++    role: Optional[str] = None,
++    x_account_token: Optional[str] = Header(None),
++):
++    meta = _meta_or_404(journey_id)
++    _require_journey_owner(meta, x_account_token)
++    role_val = (role or "").strip().lower() or None
++    if not role_val or role_val not in VALID_ROLES:
++        raise HTTPException(status_code=400, detail="請指定要略過的旋律或節奏")
++    entry = skip_sound_role(meta, slot, role_val)
++    if not entry:
++        raise HTTPException(status_code=404, detail="找不到這軌錄音")
++    if meta.get("final_file") or meta.get("preview_file") or meta.get("final_voice_file") or meta.get("final_candidates"):
++        remix_existing_outputs(meta)
++    store.save_meta(journey_id, meta)
++    return {"ok": True, "sounds": meta.get("sounds") or [], "sound": entry}
++
++
++@router.post("/api/journey/{journey_id}/layers/restore")
++def restore_journey_layers(
++    journey_id: str,
++    x_account_token: Optional[str] = Header(None),
++):
++    """只還原這一趟旅程的對外成品到底檔，不批次處理其他旅程。"""
++    meta = _meta_or_404(journey_id)
++    _require_journey_owner(meta, x_account_token)
++    restore_base_outputs(meta)
++    store.save_meta(journey_id, meta)
++    return {"ok": True, "restored": True, "journey_id": journey_id}
++
++
++@router.post("/api/journey/{journey_id}/layers/remix")
++def remix_journey_layers(
++    journey_id: str,
++    x_account_token: Optional[str] = Header(None),
++):
++    meta = _meta_or_404(journey_id)
++    _require_journey_owner(meta, x_account_token)
++    remix_existing_outputs(meta)
++    store.save_meta(journey_id, meta)
++    return {"ok": True, "layer_status": meta.get("layer_status"), "report": meta.get("layer_mix_report")}
++
++
++@router.post("/api/journey/{journey_id}/layers/settings")
++def update_layer_settings(
++    journey_id: str,
++    body: LayerMixBody,
++    x_account_token: Optional[str] = Header(None),
++):
++    """只改混音設定並重混，不重新生成歌曲。"""
++    meta = _meta_or_404(journey_id)
++    _require_journey_owner(meta, x_account_token)
++    current = mix_settings(meta)
++    incoming = body.model_dump(exclude_none=True) if hasattr(body, "model_dump") else body.dict(exclude_none=True)
++    if "rhythm_layout" in incoming and incoming["rhythm_layout"] not in ("intro", "background"):
++        raise HTTPException(status_code=400, detail="rhythm_layout 只能是 intro 或 background")
++    current.update(incoming)
++    meta["layer_mix"] = current
++    bump_layers_version(meta)
++    remix_existing_outputs(meta)
++    store.save_meta(journey_id, meta)
++    return {"ok": True, "mix": mix_settings(meta), "report": meta.get("layer_mix_report")}
++
++
+ @router.post("/api/journey/{journey_id}/story")
+ def save_story(journey_id: str, body: StoryBody):
+     meta = _meta_or_404(journey_id)
+@@ -711,8 +886,7 @@ def pick_final(
+ ):
+     """從兩版候選中選定一首寫入 final.mp3（一次 finalize＝1 TOKEN，含兩版）。"""
+     meta = _meta_or_404(journey_id)
+-    if x_account_token:
+-        _require_journey_owner(meta, x_account_token)
++    _require_journey_owner(meta, x_account_token)
+     try:
+         meta = service.pick_final_candidate(journey_id, body.choice)
+     except Exception as e:
+@@ -809,6 +983,8 @@ def get_audio(journey_id: str, kind: str):
+         name = meta.get("final_file")
+     elif kind in ("final-voice", "final_voice"):
+         name = meta.get("final_voice_file")
++    elif "base" in kind.lower() or "/" in kind or "\\" in kind:
++        raise HTTPException(status_code=404, detail="無此音檔")
+     elif kind.startswith("candidate-") or kind.startswith("candidate_"):
+         cid = kind.split("-", 1)[-1] if "-" in kind else kind.split("_", 1)[-1]
+         name = None
+@@ -822,6 +998,8 @@ def get_audio(journey_id: str, kind: str):
+         raise HTTPException(status_code=404, detail="無此音檔")
+     if not name:
+         raise HTTPException(status_code=404, detail="音檔尚未準備好")
++    if ".base." in str(name) or str(name).endswith(".base.mp3"):
++        raise HTTPException(status_code=404, detail="無此音檔")
+     path = store.output_dir(journey_id) / name
+     if not path.exists():
+         raise HTTPException(status_code=404, detail="音檔不存在")
+diff --git a/app/journey/service.py b/app/journey/service.py
+index e4edd47..200aa6f 100644
+--- a/app/journey/service.py
++++ b/app/journey/service.py
+@@ -12,6 +12,13 @@ from typing import Dict, List, Optional
+ 
+ from app.content.loader import auto_keywords, load_destination, resolve_engine_style, story_to_keywords
+ from app.journey import store
++from app.journey.layers import (
++    apply_layers_to_output,
++    ensure_clean_base,
++    material_for_compose,
++    merge_live_layer_state,
++    public_layer_status,
++)
+ 
+ 
+ def _step(meta: dict, label: str) -> None:
+@@ -21,6 +28,9 @@ def _step(meta: dict, label: str) -> None:
+ 
+ 
+ def primary_sound_path(meta: dict) -> Optional[Path]:
++    preferred = material_for_compose(meta)
++    if preferred:
++        return preferred
+     sounds = meta.get("sounds") or []
+     if not sounds:
+         return None
+@@ -111,16 +121,18 @@ def build_sound_trace(meta: dict, destination: Optional[dict] = None) -> dict:
+         "effects": effects,
+         "headline": "你收集的聲音，這樣變成歌",
+         "summary": (
+-            "現場原音不會整段疊進成品（避免變吵），"
+-            "但會分析出明暗、速度、輪廓與音高動機，寫進旋律；"
+-            "AI 唱歌會沿用這些參數與你的歌詞來完成整曲。"
++            "旋律與節奏會先擷取清楚片段；通過檢查的短句才會輕輕混進成品。"
++            "未採用的素材會標原因，不會把整段環境聲或談話放進歌裡。"
++            "同時仍分析明暗、速度、輪廓與動機，寫進旋律與歌詞。"
+         ),
+         "into_final": [
+             "旋律調性與速度（BPM／Key）",
+             "由錄音輪廓推導的主旋律走向",
++            "通過檢查的節奏／旋律短句（若有採用）",
+             "風格與感覺卡決定的編排語氣",
+             "你的故事關鍵字寫成的歌詞",
+         ],
++        "layers": public_layer_status(meta),
+     }
+ 
+ 
+@@ -214,6 +226,9 @@ def run_compose(journey_id: str) -> dict:
+         dest_file = store.output_dir(journey_id) / out_name
+         shutil.copyfile(preview_path, dest_file)
+         meta["preview_file"] = out_name
++        ensure_clean_base(store.output_dir(journey_id), out_name)
++        merge_live_layer_state(meta)
++        apply_layers_to_output(meta, out_name, kind="preview")
+     else:
+         meta["preview_file"] = None
+     meta["status"] = "preview"
+@@ -236,8 +251,16 @@ def run_remake_preview(journey_id: str) -> dict:
+     preview_path = _render_arrangement(meta, use_voiceprint=False)
+     out_name = Path(preview_path).name
+     dest_file = store.output_dir(journey_id) / out_name
+-    shutil.copyfile(preview_path, dest_file)
++    if Path(preview_path).resolve() != dest_file.resolve():
++        shutil.copyfile(preview_path, dest_file)
++    # 新預覽是乾淨底檔，清掉舊 base 再混一次
++    base = dest_file.with_name(f"{dest_file.stem}.base{dest_file.suffix}")
++    if base.exists():
++        base.unlink()
+     meta["preview_file"] = out_name
++    ensure_clean_base(store.output_dir(journey_id), out_name)
++    merge_live_layer_state(meta)
++    apply_layers_to_output(meta, out_name, kind="preview")
+     if meta.get("status") not in ("done", "finalizing"):
+         meta["status"] = "preview"
+     store.save_meta(journey_id, meta)
+@@ -418,7 +441,11 @@ def run_finalize_ai(journey_id: str) -> dict:
+         print(f"[journey] ACE-Step failed: {e}")
+         raise RuntimeError("AI 唱歌製作失敗，請稍後再試") from e
+ 
+-    shutil.copy2(out_dir / candidate["file"], out_dir / "final.mp3")
++    # 剛轉出的候選是乾淨底檔，先備份再混；同時改讀最新收音，避免舊工作覆寫重錄
++    ensure_clean_base(out_dir, candidate["file"])
++    merge_live_layer_state(meta)
++    apply_layers_to_output(meta, candidate["file"], kind=f"candidate-{candidate['id']}")
++    _publish_candidate_as_final(meta, out_dir, candidate["file"])
+     _remember_ace(meta, ace_stats, 1)
+     meta["final_candidates"] = [candidate]
+     meta["final_file"] = "final.mp3"
+@@ -428,10 +455,31 @@ def run_finalize_ai(journey_id: str) -> dict:
+     meta["ai_singer_label"] = tpl.get("label")
+     meta["status"] = "done"
+     _set_finalize_progress(meta, 100, "完成")
++    merge_live_layer_state(meta)
++    apply_layers_to_output(meta, "final.mp3", kind="final")
+     store.save_meta(journey_id, meta)
+     return meta
+ 
+ 
++def _publish_candidate_as_final(meta: dict, out_dir: Path, candidate_file: str) -> None:
++    """把候選發成 final，並帶上乾淨底檔，之後只從底檔混一次。"""
++    src = out_dir / candidate_file
++    dest = out_dir / "final.mp3"
++    src_base = out_dir / f"{Path(candidate_file).stem}.base{Path(candidate_file).suffix}"
++    dest_base = out_dir / "final.base.mp3"
++    # 只採用該候選自己的乾淨底檔。沒有底檔時，僅在尚未混過的情況下把候選當乾淨來源。
++    if not src_base.exists():
++        cache = meta.get("layer_mix_cache") if isinstance(meta.get("layer_mix_cache"), dict) else {}
++        already_mixed = any(str(k).startswith("candidate-") or k == "final" for k in cache)
++        if already_mixed:
++            raise RuntimeError("找不到這版的乾淨底檔，請重新製作")
++        shutil.copy2(src, src_base)
++    shutil.copy2(src_base, dest_base)
++    shutil.copy2(src_base, dest)
++    merge_live_layer_state(meta)
++    apply_layers_to_output(meta, "final.mp3", kind="final")
++
++
+ def pick_final_candidate(journey_id: str, choice: str) -> dict:
+     """舊旅程（曾一次做多版）從候選中選定一首寫入 final.mp3。"""
+     meta = store.load_meta(journey_id)
+@@ -453,8 +501,9 @@ def pick_final_candidate(journey_id: str, choice: str) -> dict:
+     src = store.output_dir(journey_id) / picked["file"]
+     if not src.exists():
+         raise RuntimeError("選中的音檔不存在")
+-    dest = store.output_dir(journey_id) / "final.mp3"
+-    shutil.copy2(src, dest)
++    meta["final_candidates"] = cands
++    merge_live_layer_state(meta)
++    _publish_candidate_as_final(meta, store.output_dir(journey_id), picked["file"])
+     meta["final_file"] = "final.mp3"
+     meta["final_choice"] = picked["id"]
+     meta["status"] = "done"
+@@ -489,7 +538,13 @@ def run_finalize_voice(journey_id: str) -> dict:
+     out_name = "final-voice" + Path(final_path).suffix
+     dest_file = store.output_dir(journey_id) / out_name
+     shutil.copyfile(final_path, dest_file)
++    base = dest_file.with_name(f"{dest_file.stem}.base{dest_file.suffix}")
++    if base.exists():
++        base.unlink()
+     meta["final_voice_file"] = out_name
++    ensure_clean_base(store.output_dir(journey_id), out_name)
++    merge_live_layer_state(meta)
++    apply_layers_to_output(meta, out_name, kind="final-voice")
+     meta["status"] = "done"
+     meta["share_public"] = True
+     _set_finalize_progress(meta, 100, "完成")
+diff --git a/app/journey/store.py b/app/journey/store.py
+index c416e15..1ea24da 100644
+--- a/app/journey/store.py
++++ b/app/journey/store.py
+@@ -314,8 +314,12 @@ def account_journey_detail(meta: Dict[str, Any]) -> Dict[str, Any]:
+             continue
+         sounds.append({
+             "slot": s.get("slot"),
++            "role": s.get("role"),
+             "label": s.get("label") or s.get("slot"),
+             "filename": s.get("filename"),
++            "usable": s.get("usable"),
++            "status": s.get("status"),
++            "skip_reason": s.get("skip_reason") or "",
+             "url": f"/api/journey/{jid}/sounds/{s['filename']}",
+         })
+     card.update({
+diff --git a/app/tourist/app.js b/app/tourist/app.js
+index 73fca62..529536e 100644
+--- a/app/tourist/app.js
++++ b/app/tourist/app.js
+@@ -12,6 +12,7 @@
+   let selectedSinger = null;
+   let singerCatalog = [];
+   let activeSlot = null;
++  let activeRole = "melody";
+   let mediaRecorder = null;
+   let chunks = [];
+   let lastBlob = null;
+@@ -231,6 +232,41 @@
+     });
+   }
+ 
++  function roleHint(role) {
++    return role === "rhythm"
++      ? "敲出自己的節奏，中間可以停一下"
++      : "敲一小段有高低變化的聲音";
++  }
++
++  function findSound(slot, role) {
++    return (journey.sounds || []).find((s) => s.slot === slot && (s.role || "") === (role || ""))
++      || (journey.sounds || []).find((s) => s.slot === slot && !s.role);
++  }
++
++  function stopCollectPlayback() {
++    const preview = $("collectPreview");
++    if (preview) {
++      preview.pause();
++    }
++  }
++
++  async function leaveCollectTrack() {
++    stopCollectPlayback();
++    if (recording) await stopCollectRecording();
++    else if (recStream) {
++      recStream.getTracks().forEach((t) => t.stop());
++      recStream = null;
++    }
++  }
++
++  function setActiveRole(role) {
++    activeRole = role === "rhythm" ? "rhythm" : "melody";
++    $("btnRoleMelody")?.classList.toggle("is-active", activeRole === "melody");
++    $("btnRoleRhythm")?.classList.toggle("is-active", activeRole === "rhythm");
++    if ($("collectRoleHint")) $("collectRoleHint").textContent = roleHint(activeRole);
++    refreshSoundBoxState();
++  }
++
+   function setupSoundBox() {
+     const box = $("soundBox");
+     box.innerHTML = "";
+@@ -244,42 +280,58 @@
+       const row = document.createElement("div");
+       row.className = "sound-slot";
+       row.dataset.slot = t.id;
+-      row.innerHTML = `<div><strong>${i + 1}. ${t.label}</strong><div class="status" data-state>尚未收集</div></div><button class="secondary" type="button">選擇</button>`;
+-      row.addEventListener("click", () => {
++      row.innerHTML = `<div><strong>${i + 1}. ${t.label}</strong><div class="status" data-state>尚未收集</div><span class="role-state" data-roles></span></div><button class="secondary" type="button">選擇</button>`;
++      row.addEventListener("click", async () => {
++        await leaveCollectTrack();
+         activeSlot = t.id;
+         $("collectSlotHint").textContent = `正在收集：${t.label}`;
+         box.querySelectorAll(".sound-slot").forEach((s) => {
+           s.classList.toggle("is-active", s.dataset.slot === activeSlot);
+         });
++        refreshSoundBoxState();
+       });
+       box.appendChild(row);
+     });
+     const first = box.querySelector(".sound-slot");
+     if (first) first.classList.add("is-active");
+     $("collectLead").textContent = selectedRoute
+-      ? `${selectedRoute.label}：找到這些聲音，再進入創作。`
++      ? `${selectedRoute.label}：每個任務都可以錄旋律和節奏，單軌也能繼續。`
+       : "找一個最能代表今天的聲音。";
+     $("collectSlotHint").textContent = `正在收集：${tasks[0].label}`;
++    setActiveRole(activeRole);
+     refreshSoundBoxState();
+   }
+ 
+   function refreshSoundBoxState() {
+-    const done = new Set((journey.sounds || []).map((s) => s.slot));
++    const sounds = journey.sounds || [];
+     document.querySelectorAll("#soundBox .sound-slot").forEach((row) => {
+       const slot = row.dataset.slot;
+       const state = row.querySelector("[data-state]");
+-      if (done.has(slot)) {
++      const roles = row.querySelector("[data-roles]");
++      const melody = sounds.find((s) => s.slot === slot && s.role === "melody");
++      const rhythm = sounds.find((s) => s.slot === slot && s.role === "rhythm");
++      const legacy = sounds.find((s) => s.slot === slot && !s.role);
++      const bits = [];
++      if (melody) bits.push(melody.usable === false ? "旋律未採用" : "旋律 ✓");
++      if (rhythm) bits.push(rhythm.usable === false ? "節奏未採用" : "節奏 ✓");
++      if (legacy) bits.push("舊版聲音 ✓");
++      if (melody || rhythm || legacy) {
+         row.classList.add("done");
+         state.textContent = "已收集 ✓";
+       } else {
+         row.classList.remove("done");
+         state.textContent = "尚未收集";
+       }
++      if (roles) roles.textContent = bits.join("　") || "可錄旋律或節奏";
+     });
+-    const need = document.querySelectorAll("#soundBox .sound-slot").length;
+-    const have = done.size;
+-    $("btnCollectNext").disabled = have < Math.min(1, need);
+-    if (have >= 1) $("btnCollectNext").disabled = false;
++    const have = sounds.length;
++    $("btnCollectNext").disabled = have < 1;
++    const current = findSound(activeSlot, activeRole);
++    if ($("btnPlayExtract")) $("btnPlayExtract").disabled = !(current && current.usable && current.filename);
++    if ($("btnDeleteRole")) $("btnDeleteRole").disabled = !current;
++    if (current && current.usable === false && current.skip_reason) {
++      setStatus($("collectStatus"), current.skip_reason);
++    }
+   }
+ 
+   async function ensureJourney() {
+@@ -888,8 +940,11 @@
+         ? lastBlob
+         : await blobToWav(lastBlob);
+       const fd = new FormData();
+-      fd.append("file", wavBlob, `${activeSlot}.wav`);
++      fd.append("file", wavBlob, `${activeSlot}-${activeRole}.wav`);
+       fd.append("slot", activeSlot);
++      fd.append("role", activeRole);
++      const task = ((selectedRoute && selectedRoute.soundTasks) || []).find((t) => t.id === activeSlot);
++      if (task?.label) fd.append("label", `${task.label}・${activeRole === "rhythm" ? "節奏" : "旋律"}`);
+       const data = await api(`/api/journey/${journey.id}/sounds`, {
+         method: "POST",
+         body: fd,
+@@ -897,7 +952,13 @@
+       });
+       journey.sounds = data.sounds;
+       refreshSoundBoxState();
+-      setStatus($("collectStatus"), "已收進聲音盒");
++      const saved = data.sound || findSound(activeSlot, activeRole);
++      if (saved && saved.usable === false) {
++        setStatus($("collectStatus"), saved.skip_reason || "這段未採用，可重錄或略過", true);
++      } else {
++        setStatus($("collectStatus"), "已收進聲音盒，可聽擷取結果");
++        if ($("btnPlayExtract")) $("btnPlayExtract").disabled = false;
++      }
+       $("btnKeep").disabled = true;
+     } catch (err) {
+       setStatus($("collectStatus"), err.message || "上傳失敗", true);
+@@ -1855,7 +1916,68 @@
+   $("recBtn").addEventListener("click", () => {
+     startRecording().catch((e) => setStatus($("collectStatus"), e.message || "錄音失敗", true));
+   });
++  $("btnRoleMelody")?.addEventListener("click", async () => {
++    await leaveCollectTrack();
++    setActiveRole("melody");
++  });
++  $("btnRoleRhythm")?.addEventListener("click", async () => {
++    await leaveCollectTrack();
++    setActiveRole("rhythm");
++  });
+   $("btnPlayLast").addEventListener("click", () => $("collectPreview").play());
++  $("btnPlayExtract")?.addEventListener("click", async () => {
++    const current = findSound(activeSlot, activeRole);
++    if (!current?.filename || !journey?.id) return;
++    stopCollectPlayback();
++    const preview = $("collectPreview");
++    const url = `/api/journey/${journey.id}/sounds/${encodeURIComponent(current.filename)}/extract`;
++    try {
++      const res = await fetch(url, { headers: authHeaders() });
++      if (!res.ok) throw new Error("還沒有可聽的擷取結果");
++      const blob = await res.blob();
++      if (preview.src) URL.revokeObjectURL(preview.src);
++      preview.src = URL.createObjectURL(blob);
++      preview.style.display = "block";
++      await preview.play();
++    } catch (err) {
++      setStatus($("collectStatus"), err.message || "無法播放擷取結果", true);
++    }
++  });
++  $("btnSkipRole")?.addEventListener("click", async () => {
++    if (!journey?.id || !activeSlot) {
++      setStatus($("collectStatus"), activeRole === "rhythm" ? "已略過節奏，可改錄旋律或下一步" : "已略過旋律，可改錄節奏或下一步");
++      return;
++    }
++    const current = findSound(activeSlot, activeRole);
++    if (!current) {
++      setStatus($("collectStatus"), activeRole === "rhythm" ? "已略過節奏，可改錄旋律或下一步" : "已略過旋律，可改錄節奏或下一步");
++      return;
++    }
++    try {
++      const data = await api(`/api/journey/${journey.id}/sounds/${encodeURIComponent(activeSlot)}/skip?role=${activeRole}`, {
++        method: "POST",
++        body: "{}",
++      });
++      journey.sounds = data.sounds;
++      refreshSoundBoxState();
++      setStatus($("collectStatus"), "已略過這軌，這段不會放進歌曲");
++    } catch (err) {
++      setStatus($("collectStatus"), err.message || "略過失敗", true);
++    }
++  });
++  $("btnDeleteRole")?.addEventListener("click", async () => {
++    if (!journey?.id || !activeSlot) return;
++    try {
++      const data = await api(`/api/journey/${journey.id}/sounds/${encodeURIComponent(activeSlot)}?role=${activeRole}`, {
++        method: "DELETE",
++      });
++      journey.sounds = data.sounds;
++      refreshSoundBoxState();
++      setStatus($("collectStatus"), "已刪除這軌");
++    } catch (err) {
++      setStatus($("collectStatus"), err.message || "刪除失敗", true);
++    }
++  });
+   $("btnRedo").addEventListener("click", () => {
+     lastBlob = null;
+     $("btnKeep").disabled = true;
+diff --git a/app/tourist/index.html b/app/tourist/index.html
+index 93a5dc0..99b6d97 100644
+--- a/app/tourist/index.html
++++ b/app/tourist/index.html
+@@ -161,7 +161,12 @@
+             <h2>收集旅行聲音</h2>
+             <p class="lead" id="collectLead">找一個最能代表「今天」的聲音。</p>
+             <div class="sound-box" id="soundBox"></div>
+-            <p class="status" id="collectSlotHint">點一個空格，開始錄音</p>
++            <div class="role-picks" id="rolePicks">
++              <button type="button" class="secondary is-active" id="btnRoleMelody" data-role="melody">錄旋律</button>
++              <button type="button" class="secondary" id="btnRoleRhythm" data-role="rhythm">錄節奏</button>
++            </div>
++            <p class="status" id="collectSlotHint">點一個任務，再選錄旋律或錄節奏</p>
++            <p class="hint" id="collectRoleHint">敲一小段有高低變化的聲音</p>
+             <div class="rec-wrap">
+               <button class="rec-orb" id="recBtn" type="button" aria-label="開始錄音">
+                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+@@ -175,8 +180,11 @@
+               <canvas class="rec-wave" id="recWave" width="320" height="56" hidden aria-hidden="true"></canvas>
+             </div>
+             <div class="actions">
+-              <button class="secondary" id="btnPlayLast" disabled>聽聽看</button>
++              <button class="secondary" id="btnPlayLast" disabled>聽原音</button>
++              <button class="secondary" id="btnPlayExtract" disabled>聽擷取結果</button>
+               <button class="secondary" id="btnRedo" disabled>再錄一次</button>
++              <button class="secondary" id="btnSkipRole">略過這軌</button>
++              <button class="secondary" id="btnDeleteRole">刪除這軌</button>
+               <button class="primary" id="btnKeep" disabled>就用這個</button>
+             </div>
+             <audio id="collectPreview" style="display:none;width:100%;margin-top:12px;" controls></audio>
+diff --git a/app/tourist/styles.css b/app/tourist/styles.css
+index 59d9229..9cafd80 100644
+--- a/app/tourist/styles.css
++++ b/app/tourist/styles.css
+@@ -867,6 +867,10 @@ input:focus, textarea:focus {
+ textarea { min-height: 96px; resize: vertical; }
+ 
+ .sound-box { display: grid; gap: 8px; margin: 16px 0; }
++.role-picks { display: flex; gap: 8px; margin: 8px 0 4px; }
++.role-picks .is-active { border-color: var(--navy); box-shadow: 0 0 0 2px rgba(26, 43, 74, 0.18); }
++.sound-slot .role-state { display: block; font-size: 13px; color: var(--muted); margin-top: 4px; }
++.hint { color: var(--muted); font-size: 14px; margin: 4px 0 8px; }
+ .sound-slot {
+   display: flex;
+   justify-content: space-between;
+diff --git a/docs/phase2/listen-windows.json b/docs/phase2/listen-windows.json
+new file mode 100644
+index 0000000..0389871
+--- /dev/null
++++ b/docs/phase2/listen-windows.json
+@@ -0,0 +1,74 @@
++{
++  "A-original": {
++    "sha": "81d43e6b07ff",
++    "duration": 62.041,
++    "windows": {
++      "0.25s": 0.01419,
++      "2.0s": 0.01949,
++      "12s": 0.02492,
++      "24s": 0.02238,
++      "40s": 0.02534,
++      "55s": 0.01799
++    }
++  },
++  "B-rhythm": {
++    "sha": "57697b094c42",
++    "duration": 62.041,
++    "windows": {
++      "0.25s": 0.0296,
++      "2.0s": 0.01849,
++      "12s": 0.02367,
++      "24s": 0.02126,
++      "40s": 0.02407,
++      "55s": 0.01709
++    }
++  },
++  "C-melody": {
++    "sha": "2efc50905781",
++    "duration": 62.041,
++    "windows": {
++      "0.25s": 0.01348,
++      "2.0s": 0.06771,
++      "12s": 0.02367,
++      "24s": 0.02126,
++      "40s": 0.02407,
++      "55s": 0.01709
++    }
++  },
++  "D-both": {
++    "sha": "6e3650cf9b13",
++    "duration": 62.041,
++    "windows": {
++      "0.25s": 0.0296,
++      "2.0s": 0.06771,
++      "12s": 0.02367,
++      "24s": 0.02126,
++      "40s": 0.02407,
++      "55s": 0.01709
++    }
++  },
++  "B-rhythm-background": {
++    "sha": "43dbe9726adc",
++    "duration": 62.041,
++    "windows": {
++      "0.25s": 0.0296,
++      "2.0s": 0.01849,
++      "12s": 0.02367,
++      "24s": 0.0325,
++      "40s": 0.02407,
++      "55s": 0.01709
++    }
++  },
++  "D-both-background": {
++    "sha": "1768bdf0e1c2",
++    "duration": 62.041,
++    "windows": {
++      "0.25s": 0.0296,
++      "2.0s": 0.06771,
++      "12s": 0.02367,
++      "24s": 0.0325,
++      "40s": 0.02407,
++      "55s": 0.01709
++    }
++  }
++}
+\ No newline at end of file
+diff --git a/docs/phase2/live-acl.json b/docs/phase2/live-acl.json
+new file mode 100644
+index 0000000..1da4316
+--- /dev/null
++++ b/docs/phase2/live-acl.json
+@@ -0,0 +1,142 @@
++{
++  "acl": [
++    {
++      "name": "unauth GET journey",
++      "expected": 401,
++      "actual": 401,
++      "fields": [
++        "detail"
++      ]
++    },
++    {
++      "name": "other GET journey",
++      "expected": 403,
++      "actual": 403,
++      "fields": [
++        "detail"
++      ]
++    },
++    {
++      "name": "owner GET journey",
++      "expected": 200,
++      "actual": 200,
++      "fields": [
++        "account_id",
++        "ai_singer_id",
++        "bpm",
++        "companions",
++        "compose_steps",
++        "compute_usage",
++        "cover_file",
++        "created",
++        "destination",
++        "engine_style",
++        "error",
++        "feeling",
++        "final_file",
++        "final_voice_file",
++        "id",
++        "key",
++        "layer_mix_cache",
++        "layers_version",
++        "lyrics",
++        "memory",
++        "mood_id",
++        "nickname",
++        "notes",
++        "place",
++        "preview_file",
++        "route_id",
++        "share_public",
++        "slug",
++        "sounds",
++        "status",
++        "title",
++        "token_usage",
++        "updated",
++        "voiceprint_consent"
++      ]
++    },
++    {
++      "name": "unauth GET sound",
++      "expected": 401,
++      "actual": 401,
++      "fields": [
++        "detail"
++      ]
++    },
++    {
++      "name": "other GET extract",
++      "expected": 403,
++      "actual": 403,
++      "fields": [
++        "detail"
++      ]
++    },
++    {
++      "name": "unauth DELETE",
++      "expected": 401,
++      "actual": 401,
++      "fields": [
++        "detail"
++      ]
++    },
++    {
++      "name": "other DELETE",
++      "expected": 403,
++      "actual": 403,
++      "fields": [
++        "detail"
++      ]
++    },
++    {
++      "name": "public share payload",
++      "expected": 200,
++      "actual": 200,
++      "fields": [
++        "ai_singer_label",
++        "audio_url",
++        "audio_voice_url",
++        "chorus",
++        "companions",
++        "core_line",
++        "created",
++        "cta_path",
++        "destination",
++        "feeling",
++        "has_voice_final",
++        "memory",
++        "nickname",
++        "place",
++        "route_id",
++        "slug",
++        "title",
++        "verse"
++      ]
++    }
++  ],
++  "share_keys": [
++    "ai_singer_label",
++    "audio_url",
++    "audio_voice_url",
++    "chorus",
++    "companions",
++    "core_line",
++    "created",
++    "cta_path",
++    "destination",
++    "feeling",
++    "has_voice_final",
++    "memory",
++    "nickname",
++    "place",
++    "route_id",
++    "slug",
++    "title",
++    "verse"
++  ],
++  "mixed": "cdb081575a42",
++  "base": "79ead919ff0a",
++  "journey_mask": "LN7h…",
++  "slug_mask": "4m…"
++}
+\ No newline at end of file
+diff --git a/docs/phase2/live-flag.json b/docs/phase2/live-flag.json
+new file mode 100644
+index 0000000..cbb487a
+--- /dev/null
++++ b/docs/phase2/live-flag.json
+@@ -0,0 +1,13 @@
++{
++  "flag0_existing_kept_mix": true,
++  "restore_matched_base": true,
++  "flag0_new_preview_stayed_clean": true,
++  "hashes": {
++    "mixed": "cdb081575a42",
++    "base": "79ead919ff0a",
++    "preview": "49b41ada6b86"
++  },
++  "journey_mask": "LN7h\u2026",
++  "flag1_reenabled_remix_differs_from_base": true,
++  "reenabled_hash": "cdb081575a42"
++}
+\ No newline at end of file
+diff --git a/docs/phase2/t02-output.json b/docs/phase2/t02-output.json
+new file mode 100644
+index 0000000..5e7e07b
+--- /dev/null
++++ b/docs/phase2/t02-output.json
+@@ -0,0 +1,100 @@
++{
++  "a": {
++    "label": "pattern-a",
++    "placed_at": 0.5,
++    "rows": [
++      {
++        "i": 1,
++        "source": 0.2034,
++        "mapped": 0.512,
++        "measured": 0.512,
++        "error_ms": 0.0
++      },
++      {
++        "i": 2,
++        "source": 0.4248,
++        "mapped": 0.7334,
++        "measured": 0.7334,
++        "error_ms": 0.0
++      },
++      {
++        "i": 3,
++        "source": 1.1536,
++        "mapped": 1.4622,
++        "measured": 1.4622,
++        "error_ms": 0.0
++      },
++      {
++        "i": 4,
++        "source": 1.3651,
++        "mapped": 1.6737,
++        "measured": 1.6737,
++        "error_ms": 0.0
++      },
++      {
++        "i": 5,
++        "source": 1.5837,
++        "mapped": 1.8923,
++        "measured": 1.8923,
++        "error_ms": 0.0
++      }
++    ],
++    "extra": [],
++    "detected": [
++      0.5120181405895692,
++      0.7334013605442177,
++      1.4621768707482994,
++      1.6736961451247165,
++      1.8923129251700679
++    ]
++  },
++  "b": {
++    "label": "pattern-b",
++    "placed_at": 0.5,
++    "rows": [
++      {
++        "i": 1,
++        "source": 0.1834,
++        "mapped": 0.512,
++        "measured": 0.512,
++        "error_ms": 0.0
++      },
++      {
++        "i": 2,
++        "source": 0.955,
++        "mapped": 1.2836,
++        "measured": 1.2836,
++        "error_ms": 0.0
++      },
++      {
++        "i": 3,
++        "source": 1.1837,
++        "mapped": 1.5122,
++        "measured": 1.5122,
++        "error_ms": 0.0
++      },
++      {
++        "i": 4,
++        "source": 1.7253,
++        "mapped": 2.0539,
++        "measured": 2.0539,
++        "error_ms": 0.0
++      },
++      {
++        "i": 5,
++        "source": 1.9438,
++        "mapped": 2.2723,
++        "measured": 2.2723,
++        "error_ms": 0.0
++      }
++    ],
++    "extra": [],
++    "detected": [
++      0.5120181405895692,
++      1.2836054421768708,
++      1.5122448979591836,
++      2.0538775510204084,
++      2.2723356009070295
++    ]
++  }
++}
+\ No newline at end of file
+diff --git a/docs/phase2/test-log.txt b/docs/phase2/test-log.txt
+new file mode 100644
+index 0000000..c50b2a8
+--- /dev/null
++++ b/docs/phase2/test-log.txt
+@@ -0,0 +1,37 @@
++test_feature_flag_off_returns_base (__main__.RecordingLayerTests.test_feature_flag_off_returns_base) ... ok
++test_melody_phrase_detects_notes (__main__.RecordingLayerTests.test_melody_phrase_detects_notes) ... ok
++test_mix_does_not_get_louder_when_repeated (__main__.RecordingLayerTests.test_mix_does_not_get_louder_when_repeated) ... ok
++test_rhythm_keeps_five_hits_and_pause (__main__.RecordingLayerTests.test_rhythm_keeps_five_hits_and_pause) ... ok
++test_silence_rejected (__main__.RecordingLayerTests.test_silence_rejected) ... ok
++test_slot_role_keys_stable (__main__.RecordingLayerTests.test_slot_role_keys_stable) ... ok
++
++----------------------------------------------------------------------
++Ran 6 tests in 0.347s
++
++OK
++test_legacy_and_dual_roles_do_not_clobber (__main__.JourneySoundRoleTests.test_legacy_and_dual_roles_do_not_clobber) ... ok
++
++----------------------------------------------------------------------
++Ran 1 test in 0.036s
++
++OK
++/Users/hung-weichen/Automusic/.venv/lib/python3.11/site-packages/httpx/_client.py:690: DeprecationWarning: The 'app' shortcut is now deprecated. Use the explicit style 'transport=WSGITransport(app=...)' instead.
++  warnings.warn(message, DeprecationWarning)
++test_acl_two_journeys_and_share_boundary (__main__.Phase2HttpTests.test_acl_two_journeys_and_share_boundary) ... ok
++test_candidate_switch_uses_own_base (__main__.Phase2HttpTests.test_candidate_switch_uses_own_base) ... ok
++test_flag_off_new_vs_old_and_restore (__main__.Phase2HttpTests.test_flag_off_new_vs_old_and_restore) ... ok
++test_http_roles_reload_and_legacy (__main__.Phase2HttpTests.test_http_roles_reload_and_legacy) ... ok
++test_mix_interrupt_keeps_base (__main__.Phase2HttpTests.test_mix_interrupt_keeps_base) ... ok
++test_queue_stub_finalize_preview_off_and_on (__main__.Phase2HttpTests.test_queue_stub_finalize_preview_off_and_on) ... ok
++test_settings_remix_does_not_need_generation (__main__.Phase2HttpTests.test_settings_remix_does_not_need_generation) ... ok
++test_skip_removes_clip_from_share (__main__.Phase2HttpTests.test_skip_removes_clip_from_share) ... ok
++test_speech_like_skipped_by_default (__main__.Phase2HttpTests.test_speech_like_skipped_by_default) ... ok
++test_stale_job_does_not_clobber_rerecord (__main__.Phase2HttpTests.test_stale_job_does_not_clobber_rerecord) ... ok
++test_t02_output_two_patterns (__main__.Phase2OutputTimingTests.test_t02_output_two_patterns) ... ok
++
++----------------------------------------------------------------------
++Ran 11 tests in 3.795s
++
++OK
++[startup] 錄音儲存目錄：/Users/hung-weichen/Automusic/recordings
++[journey] layer mix failed, keep base: boom
+diff --git a/docs/phase2/ui-upload.json b/docs/phase2/ui-upload.json
+new file mode 100644
+index 0000000..621d6e9
+--- /dev/null
++++ b/docs/phase2/ui-upload.json
+@@ -0,0 +1,17 @@
++{
++  "slot": "wave",
++  "sounds": [
++    {
++      "slot": "wave",
++      "role": "rhythm",
++      "usable": true,
++      "status": "ready"
++    },
++    {
++      "slot": "wave",
++      "role": "melody",
++      "usable": true,
++      "status": "ready"
++    }
++  ]
++}
+\ No newline at end of file
+diff --git a/docs/recording-layers-phase2-report.md b/docs/recording-layers-phase2-report.md
+new file mode 100644
+index 0000000..0faeb72
+--- /dev/null
++++ b/docs/recording-layers-phase2-report.md
+@@ -0,0 +1,156 @@
++# 執行長回報｜第二階段整合複驗與修正
++
++**分支：** `feature/journey-recording-layers`  
++**第一階段提交：** `7b8462686ad8b570489b4126ae17010b5c66f217`  
++**第二階段提交：** `1223553afb541a02766e9e3365a39c1a9a87f9e1`  
++**基準：** `3000bb0`（已確認為祖先）  
++**未推 main、未部署、未呼叫 ACE／付費生成、未 pop／drop V2 stash。**
++
++V2 暫存仍在：`stash@{0}: preserve unrelated wip before recording-layers`。
++
++---
++
++## 0. 實際測試入口
++
++| 入口 | 是否涵蓋 |
++|------|----------|
++| V1 遊客站 `/`、`/trip`、`/api/journey/*`、`/api/share/*` | 已測 |
++| V2 `/v2`、`app/tourist_v2/` | **未涵蓋**。目前工作區沒有這批檔案；相關 WIP 仍在 stash，本次未取出、未改 |
++
++第一階段審查用 patch：`docs/phase2/phase1-7b84626.patch`  
++結案累積 patch：`docs/phase2/cumulative-3000bb0-HEAD.patch`（不含憑證、個資、音檔）
++
++---
++
++## 1. 總經理三個核心問題
++
++### 1. 節奏會不會只出現在開頭？
++
++**會。目前正式預設 `rhythm_layout=intro` 只放一段。**
++
++同一首 62.041 秒授權底檔、合成敲擊、增益 0.26：
++
++| 版 | 節奏出現位置 | 0.25 秒殘差 RMS | 24 秒殘差 RMS | 40 秒殘差 RMS |
++|----|--------------|-----------------|---------------|---------------|
++| B 預設 intro | 僅 0.25 秒 | 0.02636 | 0.00116 | 0.00131 |
++| B 比較用 background | 0.25 秒與 24.0 秒 | 0.02636 | 0.02460 | 0.00131 |
++
++原因：第一階段對位把節奏優先放在片頭空隙，沒有在主歌後再放一次。  
++已另提供可比較的背景配置：片頭一次，主歌後再放一次，**不整曲密鋪**。預設仍維持 intro，等董事長聽完再定。這不是真人空靈鼓驗收。
++
++### 2. 現場聊天會不會被放進歌曲？
++
++談話辨識仍是啟發式，**真人現場辨識率待驗**。  
++本次已改成：高風險或無法判定、以及敲擊空隙仍有持續能量時，**預設略過**。使用者可先聽擷取、略過或重錄。略過後會從乾淨底檔重混，分享音訊回到底檔。  
++合成「敲擊＋持續談話」已能略過；乾淨合成敲擊仍可採用。這不能代替親子現場錄音。
++
++### 3. 合成測試與真實空靈鼓
++
++合成五擊與輸出端對時已補測。空靈鼓延音、共振、連擊 **待真人素材**。未用合成結果代替真人驗收。
++
++---
++
++## 2. 修正前後
++
++| 問題 | 修正前 | 修正後 |
++|------|--------|--------|
++| 未登入讀旅程詳情 | HTTP 200，含 `sounds` 與分析 | HTTP 401 |
++| 未登入上傳／刪除錄音 | HTTP 200 | HTTP 401 |
++| 其他帳號刪別人的軌 | 修正前未擋上傳／刪除 | HTTP 403 |
++| 「略過這軌」 | 只改畫面文字，成品仍可能留著該段 | 伺服器標記略過並重混，分享雜湊改變 |
++| 談話夾敲擊 | 合成談話混敲擊仍 `usable=true` | 預設略過 |
++| 選候選一→二→一 | 底檔可能沿用前一版或把混音當來源 | `final.base` 雜湊等於該候選自己的 base |
++| 停用旗標 | 舊成品是否仍混音未實測 | 重啟後舊檔仍是混音；單一旅程 restore 可回到底檔；新預覽維持乾淨檔 |
++| 節奏只在片頭 | 24 秒幾乎聽不到加入的節奏 | 另提供 24 秒再出現一次的比較版 |
++
++出口比對見 `docs/phase2/live-acl.json`、`docs/phase2/live-flag.json`。識別資訊已遮蔽。
++
++---
++
++## 3. 測試環境與數量對照
++
++```text
++Python 3.11.11
++fastapi 0.104.1
++starlette 0.27.0
++httpx 0.27.2   # 本機 venv 新裝，未寫進 requirements.txt
++numpy 1.24.3
++soundfile 0.12.1
++```
++
++重跑：
++
++```bash
++.venv/bin/python3.11 tests/test_recording_layers.py -v
++.venv/bin/python3.11 tests/test_journey_sound_roles.py -v
++.venv/bin/python3.11 tests/test_phase2_integration.py -v
++```
++
++第一階段摘要寫「7 項」，是因為當時 6 個錄音／混音測試 + 1 個雙軌資料測試。報告表格把 6 個錄音測試拆成文字列，所以看起來像 6 組。
++
++本次原始輸出：`docs/phase2/test-log.txt`
++
++| 檔案 | 通過 | 失敗 | 跳過 |
++|------|------|------|------|
++| `tests/test_recording_layers.py` | 6 | 0 | 0 |
++| `tests/test_journey_sound_roles.py` | 1 | 0 | 0 |
++| `tests/test_phase2_integration.py` | 11 | 0 | 0 |
++| **合計** | **18** | **0** | **0** |
++
++11 項 phase2 名稱：ACL、候選切換、旗標還原、HTTP 雙軌重載、混音中斷、佇列替身、調音量不重送生成、略過後分享、談話略過、舊工作不覆寫重錄、T02 兩組輸出對時。
++
++---
++
++## 4. 分項結果
++
++| 項目 | 判定 | 預期 | 實際 | 證據 | 剩餘風險 |
++|------|------|------|------|------|----------|
++| P0 分享邊界 | 已實測 | 公開分享不能讀原音、分析、底檔，也不能改別人素材 | 分享 payload 無 sounds／analysis／journey id；原音 401／403；`.base` 音訊 404 | live-acl.json | 知道 journey id 的人仍可聽成品 `/audio/final`，因為播放器無法帶登入標頭。這是既有能力網址模型 |
++| P0 談話預設略過 | 測試替身 | 高風險或無法判定先略過；排除後分享無該段 | 合成談話混敲擊略過；UI 略過後狀態與伺服器一致 | 測試＋桌面瀏覽器 | 真人辨識率待驗 |
++| P0 候選底檔 | 已實測 | 選一→二→一再回一，不沿用前一候選 base | `final.base` 等於該候選自己的 base；下載與分享雜湊相同 | test_candidate_switch | 真實 ACE 兩候選未跑 |
++| P0 取消／重試／混音中斷／無底檔 | 已實測／部分 | 失敗保留底檔；不把混音當乾淨來源 | 混音丟例外後成品雜湊回到 base；缺 base 且已混過會拒絕發布 | 整合測試 | 取消 ACE 進行中工作未用真引擎 |
++| P0 旗標停用／重啟 | 已實測 | 分開核對舊成品與新輸出 | 停用重啟後舊分享仍是混音；restore 後播放／下載／分享回到底檔；新 preview 保持乾淨；再啟用重混後雜湊改變 | live-flag.json | 歷史分享不批次覆寫 |
++| T01 雙軌 HTTP | 已實測 | 同 slot 雙角色、反序、錯誤 role、空檔、舊檔、刪除、重載、切路線 | HTTP 皆通過 | test_http_roles_reload_and_legacy | 瀏覽器真錄音未完成 |
++| T01 桌面瀏覽器 | 部分實測 | UI 狀態等於伺服器採用版本 | 可見錄旋律／錄節奏；提示文字正確；重載後顯示「旋律 ✓　節奏 ✓」；略過後「旋律未採用　節奏 ✓」 | 桌面 Chromium | 麥克風回報 `Requested device not found`，沒有模擬／真實錄音。**不是手機實測** |
++| T02 成品對時 | 已實測（合成） | 五擊、長停頓、無多擊；兩組停頓不同 | 兩組輸出誤差 0 ms，無 extra hit | t02-output.json | 真人空靈鼓待驗 |
++| T04 | 部分 | 談話不進歌 | 預設略過流程通過 | 合成談話 | 真人談話待驗 |
++| T05 佇列替身 | 測試替身 | 走佇列、混音、下載、分享；預覽開關；調音量不重送生成 | finalize 佇列完成；preview 關時不渲染預覽；remake 不呼叫 ACE；settings 不呼叫 generate | queue stub 測試 | 真實 ACE 新旅程待驗 |
++| T06 下載分享 | 已實測（替身成品） | 下載與分享讀同一對外檔 | 雜湊相同 | queue／skip／candidate 測試 | 新 ACE 成品待驗 |
++| 聲紋出口 | 測試替身 | 聲紋檔也可混音並分享 | `final-voice` 下載與分享雜湊相同 | queue 測試尾段 | 無授權聲紋素材 |
++| T03／T07／T08 | 待驗 | 真人旋律、iPhone／Android、五人盲聽 | 未做 | — | 缺授權錄音與實機 |
++
++---
++
++## 5. 私有試聽位置（未進 Git）
++
++底檔：既有旅程成品，62.041 秒。素材仍是合成敲擊／短句，**非正式驗收帶**。  
++目錄：`journeys/_layer_abcd/`
++
++| 檔 | 用途 | 先聽 | SHA-256 前 12 碼 |
++|----|------|------|------------------|
++| `A-original.mp3` | 原版 | 全曲 | `81d43e6b07ff` |
++| `B-rhythm.mp3` | 預設只在片頭 | 0.25 秒 | `57697b094c42` |
++| `C-melody.mp3` | 旋律 | 2.00 秒 | `2efc50905781` |
++| `D-both.mp3` | 雙軌預設 | 0.25 秒與 2.00 秒 | `6e3650cf9b13` |
++| `B-rhythm-background.mp3` | 片頭＋主歌後 | 0.25 秒與 24.0 秒 | `43dbe9726adc` |
++| `D-both-background.mp3` | 雙軌背景比較 | 0.25／2.00／24.0 秒 | `1768bdf0e1c2` |
++
++增益維持節奏 0.26、旋律 0.16。來源：`src-rhythm.wav`、`src-melody.wav`。  
++時間窗測量：`docs/phase2/listen-windows.json`。
++
++真人三種錄音到齊後，再用同一底檔重出 A／B／C／D，不補造缺音。
++
++---
++
++## 6. 已知問題與回復
++
++- 預設節奏仍只在片頭。若董事長要主歌後也聽得到，再改預設為 `background`。
++- 談話偵測仍可能誤殺或漏放，真人現場未驗證。
++- 成品音訊 URL 仍是持有 journey id 即可聽，與舊播放器行為相同。
++- `httpx` 只裝在本機測試 venv。
++- 關閉：`JOURNEY_RECORDING_LAYERS=0` 後重啟。舊成品要回到原版時，只對該旅程呼叫 `POST /api/journey/{id}/layers/restore`。
++- 程式回復：回到 `7b84626` 或 `main` 的 `3000bb0`。
++- V2 stash 仍保留，未還原。
++
++沒有真正的手機、沒有授權真人雙軌錄音、沒有 ACE 新旅程。  
++工程複驗材料已備妥，正式聽感驗收仍待董事長與真人素材。
+diff --git a/docs/recording-layers-report.md b/docs/recording-layers-report.md
+new file mode 100644
+index 0000000..c741dfb
+--- /dev/null
++++ b/docs/recording-layers-report.md
+@@ -0,0 +1,122 @@
++# 執行長回報｜旋律與節奏雙軌收音改版
++
++**分支：** `feature/journey-recording-layers`  
++**基準：** `3000bb0`（joe210393/Automusic 旅程流程）  
++**未推 main、未部署、未送出付費／ACE 生成請求。**
++
++他人未提交工作（`app/main.py` V2 路由、`app/tourist_v2/`、查核點文件）已 `git stash`：`preserve unrelated wip before recording-layers`。
++
++---
++
++## 1. 實際音訊流程
++
++```text
++手機 PCM／MediaRecorder
++  → POST /sounds（slot=路線任務 id，可選 role=melody|rhythm）
++  → 分析：節奏起音／旋律短句／談話風險
++  → 可用才進入混音；未採用保留原檔並標原因
++
++ACE／預覽產生乾淨底檔
++  → 備份 {name}.base.mp3
++  → 從底檔混一次（不疊在已混檔上）
++  → preview / candidate / final / final-voice / 下載 / 分享 都讀對外檔
++```
++
++關閉：`JOURNEY_RECORDING_LAYERS=0` 後重啟，混音直接退回底檔。既有分享連結與歷史作品不批次重做。
++
++---
++
++## 2. 變更檔案
++
++| 檔案 | 作用 |
++|------|------|
++| `app/audio/recording_layers.py` | 節奏／旋律分析、談話風險、功能旗標 |
++| `app/audio/mix_layers.py` | 從底檔混音、對位、閃避、原子寫檔 |
++| `app/journey/layers.py` | 角色資料、分析、重混、狀態 |
++| `app/journey/router.py` | 可選 role、擷取試聽、刪除單軌 |
++| `app/journey/service.py` | 作曲素材優先旋律軌；預覽／成品／聲紋版接混音 |
++| `app/journey/store.py` | 後台詳情帶 role／是否採用 |
++| `app/tourist/index.html` `app.js` `styles.css` | 錄旋律／錄節奏、聽原音、聽擷取、重錄、刪除、略過 |
++| `tests/test_recording_layers.py` | 節奏五擊、靜音、旋律、重混不增大、旗標 |
++| `tests/test_journey_sound_roles.py` | 同任務雙軌與舊檔並存、刪一軌 |
++| `scripts/render_layer_abcd.py` | 產出 A/B/C/D |
++
++---
++
++## 3. 測試指令與結果
++
++```bash
++.venv/bin/python3.11 tests/test_recording_layers.py -v
++.venv/bin/python3.11 tests/test_journey_sound_roles.py -v
++.venv/bin/python3.11 scripts/render_layer_abcd.py \
++  --base journeys/jC2yRCDA81oQnWQ9/output/final.mp3 \
++  --out journeys/_layer_abcd --bpm 74 --key A
++```
++
++| 測試 | 結果 |
++|------|------|
++| 節奏「兩下、停一下、再三下」 | 通過：5 擊，誤差 ≤ 60 ms，長停頓保留 |
++| 靜音拒絕 | 通過 |
++| 合成旋律短句 | 通過（合成音，非真人演奏） |
++| 同一底檔重混兩次 RMS 相同 | 通過 |
++| `JOURNEY_RECORDING_LAYERS=0` 退回底檔 | 通過 |
++| 舊 slot 與 melody／rhythm 並存、刪旋律留節奏 | 通過 |
++| FastAPI TestClient | 未跑：本機 venv 無 httpx |
++| ACE 實機生成 | 未跑：任務禁止付費／正式生成 |
++
++---
++
++## 4. 四版私有試聽（未進 Git）
++
++底檔：既有旅程 `jC2yRCDA81oQnWQ9` 的 `final.mp3`（62 秒）。  
++素材：合成敲擊＋合成單音短句（無授權真人雙軌檔）。
++
++目錄：`journeys/_layer_abcd/`（journeys/ 已在 gitignore）
++
++| 版 | 檔名 | 最容易聽出差異的時間 | SHA-256 前 12 碼 |
++|----|------|----------------------|------------------|
++| A 原版 | `A-original.mp3` | — | `81d43e6b07ff` |
++| B 加節奏 | `B-rhythm.mp3` | 約 0.25 秒起 | `57697b094c42` |
++| C 加旋律 | `C-melody.mp3` | 約 2.00 秒起 | `2efc50905781` |
++| D 雙軌 | `D-both.mp3` | 節奏 0.25 秒、旋律 2.00 秒 | `6e3650cf9b13` |
++
++暫定音量：節奏 0.26、旋律 0.16。**待董事長試聽後再定。**  
++來源片段：`src-rhythm.wav`、`src-melody.wav`。
++
++客觀測量：上述時間窗 RMS 高於 A，四檔雜湊不同。這不能代替聽感。
++
++---
++
++## 5. T01–T08
++
++| 編號 | 狀態 | 說明 |
++|------|------|------|
++| T01 | 部分通過 | 資料層：反序重錄、刪一軌，另一軌與舊檔仍在。瀏覽器重整恢復未做實機點擊 |
++| T02 | 通過（合成敲擊） | 五擊順序與長停頓保留，誤差 ≤ 60 ms |
++| T03 | 待驗 | 僅合成短句通過分析；真人旋律聽感未做 |
++| T04 | 部分通過 | 靜音拒絕、雙軌資料狀態正確。談話夾雜僅啟發式，真人對話未測 |
++| T05 | 部分通過 | 重混不增大。切換候選／取消的完整 ACE 流程未實跑 |
++| T06 | 部分通過 | 程式已接 preview／final／voice／下載／分享讀對外檔。未用新生成旅程走完整下載分享 |
++| T07 | 待驗 | 無 iPhone／Android 實機 |
++| T08 | 待驗 | 無 5 人盲聽 |
++
++---
++
++## 6. 已知問題
++
++- 預覽預設仍關閉（`JOURNEY_PREVIEW`），正式出口以 ACE `final.mp3` 為主。
++- 談話偵測是啟發式，可能誤殺或漏放。
++- 對位依底檔能量找空隙，不是人工標段落。
++- 合成素材能過分析，不代表空靈鼓現場一定穩。
++- GET `/api/journey/{id}` 仍回完整 meta（含分析），與舊行為相同；公開分享 payload 不含原檔與分析。
++
++---
++
++## 7. 功能旗標與回復
++
++1. 關閉混音：環境變數 `JOURNEY_RECORDING_LAYERS=0`，重啟服務。  
++2. 已混歌曲若留有 `{stem}.base.mp3`，把底檔複製回對外檔名即可還原。  
++3. 程式回復：切回 `main`（`3000bb0`）。  
++4. 還原他人暫存：`git stash pop`（在確認不覆蓋本分支後）。
++
++工程完成，交總經理複驗；董事長試聽 A/B/C/D 後才算定版。
+diff --git a/scripts/render_layer_abcd.py b/scripts/render_layer_abcd.py
+new file mode 100644
+index 0000000..447ad62
+--- /dev/null
++++ b/scripts/render_layer_abcd.py
+@@ -0,0 +1,107 @@
++#!/usr/bin/env python3
++"""用既有成品底檔產出 A/B/C/D 私有試聽檔。不提交音檔。"""
++from __future__ import annotations
++
++import argparse
++import json
++import sys
++from pathlib import Path
++
++import numpy as np
++import soundfile as sf
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++from app.audio.mix_layers import mix_layers_onto_base, write_mix_atomic
++from app.audio.recording_layers import analyze_file
++from tests.test_recording_layers import synth_melody, synth_rhythm
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--base", required=True, help="乾淨底檔 mp3/wav")
++    parser.add_argument("--out", required=True, help="輸出目錄（勿提交 Git）")
++    parser.add_argument("--bpm", type=float, default=74)
++    parser.add_argument("--key", default="A")
++    args = parser.parse_args()
++
++    out = Path(args.out)
++    out.mkdir(parents=True, exist_ok=True)
++    rhythm_path = out / "src-rhythm.wav"
++    melody_path = out / "src-melody.wav"
++    sf.write(str(rhythm_path), synth_rhythm(), 44100)
++    sf.write(str(melody_path), synth_melody(), 44100)
++    r_an = analyze_file(str(rhythm_path), "rhythm")
++    m_an = analyze_file(str(melody_path), "melody")
++
++    base = Path(args.base)
++    settings = {
++        "enabled": True,
++        "rhythm_gain": 0.26,
++        "melody_gain": 0.16,
++        "rhythm_mute": False,
++        "melody_mute": False,
++        "rhythm_layout": "intro",
++    }
++    background = {**settings, "rhythm_layout": "background"}
++
++    # A：原版複製
++    a_path = out / "A-original.mp3"
++    if base.suffix.lower() == ".mp3":
++        a_path.write_bytes(base.read_bytes())
++    else:
++        write_mix_atomic(sf.read(str(base), always_2d=True)[0], 44100, a_path)
++
++    variants = {
++        "B-rhythm": {"rhythm": {"path": str(rhythm_path), "analysis": r_an}, "melody": None},
++        "C-melody": {"rhythm": None, "melody": {"path": str(melody_path), "analysis": m_an}},
++        "D-both": {
++            "rhythm": {"path": str(rhythm_path), "analysis": r_an},
++            "melody": {"path": str(melody_path), "analysis": m_an},
++        },
++        "B-rhythm-background": {"rhythm": {"path": str(rhythm_path), "analysis": r_an}, "melody": None, "settings": background},
++        "D-both-background": {
++            "rhythm": {"path": str(rhythm_path), "analysis": r_an},
++            "melody": {"path": str(melody_path), "analysis": m_an},
++            "settings": background,
++        },
++    }
++    report = {
++        "base": str(base),
++        "rhythm_analysis_usable": r_an.get("usable"),
++        "melody_analysis_usable": m_an.get("usable"),
++        "settings": settings,
++        "files": {"A": str(a_path)},
++        "listen_points": {},
++    }
++    for name, mats in variants.items():
++        use = mats.get("settings") or settings
++        mix, sr, info = mix_layers_onto_base(
++            base,
++            rhythm=mats["rhythm"],
++            melody=mats["melody"],
++            song_bpm=args.bpm,
++            song_key=args.key,
++            settings=use,
++        )
++        dest = out / f"{name}.mp3"
++        write_mix_atomic(mix, sr, dest)
++        report["files"][name] = str(dest)
++        report["listen_points"][name] = {
++            "rhythm_at": (info.get("rhythm") or {}).get("placed_at"),
++            "rhythm_placements": (info.get("rhythm") or {}).get("placements"),
++            "melody_at": (info.get("melody") or {}).get("placed_at"),
++            "rhythm_gain": use["rhythm_gain"],
++            "melody_gain": use["melody_gain"],
++            "rhythm_layout": use.get("rhythm_layout"),
++            "note": "合成素材比較用，非正式真人驗收；音量維持 0.26／0.16",
++        }
++
++    (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
++    print(json.dumps(report, ensure_ascii=False, indent=2))
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/test_journey_sound_roles.py b/tests/test_journey_sound_roles.py
+new file mode 100644
+index 0000000..fd6f628
+--- /dev/null
++++ b/tests/test_journey_sound_roles.py
+@@ -0,0 +1,96 @@
++"""雙軌上傳資料層：同任務旋律／節奏互不覆蓋；舊 slot 行為保留。"""
++from __future__ import annotations
++
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++import numpy as np
++import soundfile as sf
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++from app.journey import store
++from app.journey.layers import (
++    analyze_sound_entry,
++    bump_layers_version,
++    find_sound,
++    replace_sound_entry,
++    sound_filename,
++)
++
++
++def write_tone(path: Path, freq: float, seconds: float = 0.7) -> None:
++    sr = 44100
++    t = np.arange(int(sr * seconds)) / sr
++    audio = (0.3 * np.sin(2 * np.pi * freq * t)).astype(np.float32)
++    sf.write(str(path), audio, sr)
++
++
++class JourneySoundRoleTests(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        store.JOURNEYS_ROOT = Path(self.tmp.name)
++
++    def tearDown(self):
++        self.tmp.cleanup()
++
++    def test_legacy_and_dual_roles_do_not_clobber(self):
++        meta = store.create_journey(destination="suao", account_id="tester")
++        jid = meta["id"]
++        sounds_dir = store.sounds_dir(jid)
++
++        # 舊素材：無 role
++        legacy = sounds_dir / "wave.wav"
++        write_tone(legacy, 220)
++        meta["sounds"] = [{"slot": "wave", "filename": "wave.wav", "label": "wave"}]
++        store.save_meta(jid, meta)
++
++        for role, freq in (("melody", 392.0), ("rhythm", 180.0)):
++            filename = sound_filename("wave", role)
++            write_tone(sounds_dir / filename, freq)
++            entry = {
++                "slot": "wave",
++                "filename": filename,
++                "label": f"海浪・{role}",
++                "role": role,
++                "version": 1,
++            }
++            analyze_sound_entry(jid, entry)
++            replace_sound_entry(meta, entry)
++        bump_layers_version(meta)
++        store.save_meta(jid, meta)
++
++        meta = store.load_meta(jid)
++        keys = {(s.get("slot"), s.get("role")) for s in meta["sounds"]}
++        self.assertIn(("wave", None), keys)
++        self.assertIn(("wave", "melody"), keys)
++        self.assertIn(("wave", "rhythm"), keys)
++
++        # 重錄旋律，節奏與舊檔仍在
++        write_tone(sounds_dir / "wave-melody.wav", 349.0, 0.8)
++        melody = find_sound(meta, "wave", "melody")
++        analyze_sound_entry(jid, melody)
++        replace_sound_entry(meta, melody)
++        store.save_meta(jid, meta)
++        meta = store.load_meta(jid)
++        self.assertIsNotNone(find_sound(meta, "wave", "rhythm"))
++        self.assertTrue((sounds_dir / "wave.wav").exists())
++        self.assertTrue((sounds_dir / "wave-rhythm.wav").exists())
++
++        # 刪旋律
++        keep = [s for s in meta["sounds"] if not (s.get("slot") == "wave" and s.get("role") == "melody")]
++        (sounds_dir / "wave-melody.wav").unlink()
++        meta["sounds"] = keep
++        bump_layers_version(meta)
++        store.save_meta(jid, meta)
++        meta = store.load_meta(jid)
++        self.assertIsNone(find_sound(meta, "wave", "melody"))
++        self.assertIsNotNone(find_sound(meta, "wave", "rhythm"))
++        self.assertTrue(any(not s.get("role") for s in meta["sounds"]))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_phase2_integration.py b/tests/test_phase2_integration.py
+new file mode 100644
+index 0000000..a4ad5df
+--- /dev/null
++++ b/tests/test_phase2_integration.py
+@@ -0,0 +1,637 @@
++"""第二階段：HTTP 權限、雙軌、候選底檔、旗標、佇列替身、T02 輸出端。"""
++from __future__ import annotations
++
++import hashlib
++import io
++import json
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import time
++import unittest
++from pathlib import Path
++from unittest.mock import patch
++
++import numpy as np
++import soundfile as sf
++from fastapi.testclient import TestClient
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++from app.audio.mix_layers import decode_audio, mix_layers_onto_base
++from app.audio.recording_layers import analyze_file, detect_rhythm_events, load_mono
++from app.journey import store
++from app.journey.layers import apply_layers_to_output, restore_base_outputs
++from app.ops import accounts
++from tests.test_recording_layers import synth_melody, synth_rhythm, _write_wav
++
++
++def sha256_file(path: Path) -> str:
++    h = hashlib.sha256()
++    h.update(path.read_bytes())
++    return h.hexdigest()
++
++
++def wav_bytes(audio: np.ndarray, sr: int = 44100) -> bytes:
++    buf = io.BytesIO()
++    sf.write(buf, audio.astype(np.float32), sr, format="WAV")
++    return buf.getvalue()
++
++
++def synth_rhythm_alt(sr: int = 44100) -> np.ndarray:
++    """另一組停頓：一下、長停、兩下、短停、再兩下。"""
++    dur = 2.8
++    x = np.zeros(int(sr * dur), dtype=np.float32)
++    times = [0.18, 0.95, 1.18, 1.72, 1.94]
++    strengths = [0.88, 0.5, 0.82, 0.46, 0.78]
++    for t, s in zip(times, strengths):
++        i = int(t * sr)
++        n = int(0.045 * sr)
++        env = np.hanning(n).astype(np.float32) * s
++        click = env * np.sin(2 * np.pi * 1650 * np.arange(n) / sr).astype(np.float32)
++        x[i : i + n] += click[: max(0, min(n, len(x) - i))]
++    return x
++
++
++def synth_speech_like(sr: int = 44100, seconds: float = 2.2) -> np.ndarray:
++    t = np.arange(int(sr * seconds)) / sr
++    # 持續能量＋語音帶過零，模擬談話夾雜
++    voiced = 0.18 * np.sin(2 * np.pi * 180 * t) * (0.6 + 0.4 * np.sin(2 * np.pi * 4 * t))
++    noise = 0.04 * np.random.RandomState(3).randn(len(t))
++    return (voiced + noise).astype(np.float32)
++
++
++def write_tone_mp3(path: Path, freq: float, seconds: float = 4.0) -> None:
++    wav = path.with_suffix(".wav")
++    sr = 44100
++    t = np.arange(int(sr * seconds)) / sr
++    audio = np.stack([0.2 * np.sin(2 * np.pi * freq * t)] * 2, axis=1).astype(np.float32)
++    sf.write(str(wav), audio, sr)
++    ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
++    subprocess.run(
++        [ffmpeg, "-y", "-i", str(wav), "-codec:a", "libmp3lame", "-b:a", "160k", str(path)],
++        check=True,
++        capture_output=True,
++    )
++    wav.unlink(missing_ok=True)
++
++
++def window_rms(path: Path, start: float, dur: float = 0.8) -> float:
++    audio, sr = decode_audio(path)
++    mono = np.mean(audio, axis=1) if audio.ndim > 1 else audio
++    a = int(start * sr)
++    b = min(len(mono), int((start + dur) * sr))
++    frag = mono[a:b]
++    return float(np.sqrt(np.mean(frag ** 2))) if frag.size else 0.0
++
++
++def detect_hits_in_residual(mixed: Path, base: Path, start: float, end: float) -> list[float]:
++    mix, sr = decode_audio(mixed)
++    src, sr2 = decode_audio(base)
++    n = min(len(mix), len(src))
++    mix_m = np.mean(mix[:n], axis=1)
++    src_m = np.mean(src[:n], axis=1)
++    residual = mix_m - src_m
++    a = max(0, int(start * sr))
++    b = min(len(residual), int(end * sr))
++    clip = residual[a:b]
++    det = detect_rhythm_events(clip, sr)
++    return [start + t for t in (e["time"] for e in det.get("events") or [])]
++
++
++class Phase2HttpTests(unittest.TestCase):
++    @classmethod
++    def setUpClass(cls):
++        cls.tmp = tempfile.TemporaryDirectory(prefix="phase2-http-")
++        root = Path(cls.tmp.name)
++        os.environ["JOURNEYS_DIR"] = str(root / "journeys")
++        os.environ["ACCOUNTS_DIR"] = str(root / "accounts")
++        os.environ["OPS_DIR"] = str(root / "ops")
++        os.environ["JOURNEY_RECORDING_LAYERS"] = "1"
++        store.JOURNEYS_ROOT = Path(os.environ["JOURNEYS_DIR"])
++        store.JOURNEYS_ROOT.mkdir(parents=True, exist_ok=True)
++        accounts.ACCOUNTS_ROOT = Path(os.environ["ACCOUNTS_DIR"])
++        accounts.ACCOUNTS_ROOT.mkdir(parents=True, exist_ok=True)
++        from app.main import app
++
++        cls.client = TestClient(app)
++        cls.a = cls.client.post("/api/account/register", json={"email": "phase2-a@example.test"}).json()
++        cls.b = cls.client.post("/api/account/register", json={"email": "phase2-b@example.test"}).json()
++        cls.ha = {"X-Account-Token": cls.a["token"]}
++        cls.hb = {"X-Account-Token": cls.b["token"]}
++
++    @classmethod
++    def tearDownClass(cls):
++        cls.tmp.cleanup()
++
++    def _new_journey(self, headers):
++        res = self.client.post("/api/journey", json={"destination": "suao"}, headers=headers)
++        self.assertEqual(res.status_code, 200, res.text)
++        return res.json()
++
++    def _upload(self, jid, headers, slot, role, audio):
++        return self.client.post(
++            f"/api/journey/{jid}/sounds",
++            headers=headers,
++            files={"file": (f"{slot}-{role}.wav", wav_bytes(audio), "audio/wav")},
++            data={"slot": slot, "role": role, "label": f"{slot}-{role}"},
++        )
++
++    def test_acl_two_journeys_and_share_boundary(self):
++        ja = self._new_journey(self.ha)
++        jb = self._new_journey(self.hb)
++        up = self._upload(ja["id"], self.ha, "wave", "rhythm", synth_rhythm())
++        self.assertEqual(up.status_code, 200, up.text)
++        filename = up.json()["sound"]["filename"]
++
++        cases = []
++
++        def rec(name, expected, actual, extra=""):
++            cases.append({"name": name, "expected": expected, "actual": actual, "extra": extra})
++            self.assertEqual(actual, expected, f"{name}: {extra}")
++
++        rec("unauth GET journey", 401, self.client.get(f"/api/journey/{ja['id']}").status_code)
++        rec("other GET journey", 403, self.client.get(f"/api/journey/{ja['id']}", headers=self.hb).status_code)
++        rec("owner GET journey", 200, self.client.get(f"/api/journey/{ja['id']}", headers=self.ha).status_code)
++        rec("unauth GET sound", 401, self.client.get(f"/api/journey/{ja['id']}/sounds/{filename}").status_code)
++        rec("other GET sound", 403, self.client.get(f"/api/journey/{ja['id']}/sounds/{filename}", headers=self.hb).status_code)
++        rec("owner GET sound", 200, self.client.get(f"/api/journey/{ja['id']}/sounds/{filename}", headers=self.ha).status_code)
++        rec(
++            "unauth GET extract",
++            401,
++            self.client.get(f"/api/journey/{ja['id']}/sounds/{filename}/extract").status_code,
++        )
++        rec(
++            "unauth POST sound",
++            401,
++            self._upload(ja["id"], {}, "wave", "melody", synth_melody()).status_code,
++        )
++        rec(
++            "other DELETE sound",
++            403,
++            self.client.delete(f"/api/journey/{ja['id']}/sounds/wave?role=rhythm", headers=self.hb).status_code,
++        )
++        rec("unauth DELETE sound", 401, self.client.delete(f"/api/journey/{ja['id']}/sounds/wave?role=rhythm").status_code)
++        rec("audio base kind", 404, self.client.get(f"/api/journey/{ja['id']}/audio/final.base").status_code)
++        rec("B cannot read A library", 403, self.client.get(f"/api/journey/{ja['id']}/library", headers=self.hb).status_code)
++
++        meta = store.load_meta(ja["id"])
++        meta["share_public"] = True
++        meta["final_file"] = "final.mp3"
++        out = store.output_dir(ja["id"]) / "final.mp3"
++        write_tone_mp3(out, 330)
++        store.save_meta(ja["id"], meta)
++        slug = meta["slug"]
++        share = self.client.get(f"/api/share/{slug}")
++        rec("public share payload", 200, share.status_code)
++        payload = share.json()
++        leaked = [k for k in ("sounds", "analysis", "layer_mix_report", "id") if k in payload]
++        self.assertEqual(leaked, [], leaked)
++        rec("share audio", 200, self.client.get(f"/api/share/{slug}/audio").status_code)
++        rec("share cannot fetch original via journey sound", 401, self.client.get(f"/api/journey/{ja['id']}/sounds/{filename}").status_code)
++        rec("share slug is not journey id", 404, self.client.get(f"/api/journey/{slug}").status_code)
++        rec("other journey untouched", 200, self.client.get(f"/api/journey/{jb['id']}", headers=self.hb).status_code)
++        (Path(self.tmp.name) / "acl-cases.json").write_text(json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8")
++
++    def test_http_roles_reload_and_legacy(self):
++        j = self._new_journey(self.ha)
++        jid = j["id"]
++        r1 = self._upload(jid, self.ha, "wave", "rhythm", synth_rhythm())
++        r2 = self._upload(jid, self.ha, "wave", "melody", synth_melody())
++        self.assertEqual(r1.status_code, 200, r1.text)
++        self.assertEqual(r2.status_code, 200, r2.text)
++        self.assertTrue(r1.json()["sound"].get("usable"), r1.json()["sound"])
++        self.assertTrue(r2.json()["sound"].get("usable"), r2.json()["sound"])
++
++        # 反序再傳一次
++        r3 = self._upload(jid, self.ha, "wave", "melody", synth_melody())
++        r4 = self._upload(jid, self.ha, "wave", "rhythm", synth_rhythm_alt())
++        self.assertEqual(r3.status_code, 200)
++        self.assertEqual(r4.status_code, 200)
++
++        bad_role = self.client.post(
++            f"/api/journey/{jid}/sounds",
++            headers=self.ha,
++            files={"file": ("x.wav", wav_bytes(synth_rhythm()), "audio/wav")},
++            data={"slot": "wave", "role": "drums"},
++        )
++        self.assertEqual(bad_role.status_code, 400)
++        empty = self.client.post(
++            f"/api/journey/{jid}/sounds",
++            headers=self.ha,
++            files={"file": ("x.wav", b"xx", "audio/wav")},
++            data={"slot": "wave", "role": "rhythm"},
++        )
++        self.assertEqual(empty.status_code, 400)
++
++        # 舊版無 role
++        legacy = self.client.post(
++            f"/api/journey/{jid}/sounds",
++            headers=self.ha,
++            files={"file": ("wave.wav", wav_bytes(synth_melody()), "audio/wav")},
++            data={"slot": "legacy1"},
++        )
++        self.assertEqual(legacy.status_code, 200, legacy.text)
++        self.assertIsNone(legacy.json()["sound"].get("role"))
++
++        reloaded = self.client.get(f"/api/journey/{jid}", headers=self.ha).json()
++        keys = {(s.get("slot"), s.get("role")) for s in reloaded.get("sounds") or []}
++        self.assertIn(("wave", "melody"), keys)
++        self.assertIn(("wave", "rhythm"), keys)
++        self.assertIn(("legacy1", None), keys)
++
++        deleted = self.client.delete(f"/api/journey/{jid}/sounds/wave?role=melody", headers=self.ha)
++        self.assertEqual(deleted.status_code, 200)
++        after = self.client.get(f"/api/journey/{jid}", headers=self.ha).json()
++        keys = {(s.get("slot"), s.get("role")) for s in after.get("sounds") or []}
++        self.assertNotIn(("wave", "melody"), keys)
++        self.assertIn(("wave", "rhythm"), keys)
++
++        dest = self.client.get("/api/destinations/suao").json()
++        route_id = dest["routes"][0]["id"]
++        switched = self.client.post(
++            f"/api/journey/{jid}/route",
++            headers=self.ha,
++            data={"route_id": route_id},
++        )
++        self.assertEqual(switched.status_code, 200, switched.text)
++        meta = store.load_meta(jid)
++        self.assertGreaterEqual(int(meta.get("layers_version") or 0), 1)
++
++    def test_skip_removes_clip_from_share(self):
++        j = self._new_journey(self.ha)
++        jid = j["id"]
++        self.assertEqual(self._upload(jid, self.ha, "wave", "rhythm", synth_rhythm()).status_code, 200)
++        meta = store.load_meta(jid)
++        out_dir = store.output_dir(jid)
++        base = out_dir / "final.mp3"
++        write_tone_mp3(base, 220, 6.0)
++        shutil.copy2(base, out_dir / "final.base.mp3")
++        meta["final_file"] = "final.mp3"
++        meta["share_public"] = True
++        meta["bpm"] = 100
++        meta["key"] = "A"
++        store.save_meta(jid, meta)
++        apply_layers_to_output(meta, "final.mp3", kind="final")
++        store.save_meta(jid, meta)
++        mixed_hash = sha256_file(out_dir / "final.mp3")
++        share_before = hashlib.sha256(self.client.get(f"/api/share/{meta['slug']}/audio").content).hexdigest()
++        self.assertEqual(mixed_hash, sha256_file(out_dir / "final.mp3"))
++
++        skip = self.client.post(f"/api/journey/{jid}/sounds/wave/skip?role=rhythm", headers=self.ha)
++        self.assertEqual(skip.status_code, 200, skip.text)
++        self.assertFalse(skip.json()["sound"]["usable"])
++        after_hash = sha256_file(out_dir / "final.mp3")
++        base_hash = sha256_file(out_dir / "final.base.mp3")
++        self.assertEqual(after_hash, base_hash)
++        share_after = hashlib.sha256(self.client.get(f"/api/share/{meta['slug']}/audio").content).hexdigest()
++        self.assertNotEqual(share_before, share_after)
++        self.assertEqual(share_after, hashlib.sha256((out_dir / "final.mp3").read_bytes()).hexdigest())
++
++    def test_speech_like_skipped_by_default(self):
++        with tempfile.TemporaryDirectory() as td:
++            path = Path(td) / "talk.wav"
++            audio = synth_rhythm()
++            talk = synth_speech_like()
++            n = min(len(audio), len(talk))
++            mixed = audio[:n] * 0.35 + talk[:n]
++            _write_wav(path, mixed)
++            result = analyze_file(str(path), "rhythm")
++            # 啟發式可能判 risk 或 undetermined；兩者都應略過
++            self.assertFalse(result.get("usable"), result)
++            self.assertTrue(result.get("reason"))
++
++    def test_candidate_switch_uses_own_base(self):
++        j = self._new_journey(self.ha)
++        jid = j["id"]
++        self.assertEqual(self._upload(jid, self.ha, "wave", "rhythm", synth_rhythm()).status_code, 200)
++        out = store.output_dir(jid)
++        write_tone_mp3(out / "candidate_a.mp3", 261.63, 5.0)
++        write_tone_mp3(out / "candidate_b.mp3", 392.00, 5.0)
++        shutil.copy2(out / "candidate_a.mp3", out / "candidate_a.base.mp3")
++        shutil.copy2(out / "candidate_b.mp3", out / "candidate_b.base.mp3")
++        meta = store.load_meta(jid)
++        meta["final_candidates"] = [
++            {"id": "a", "file": "candidate_a.mp3"},
++            {"id": "b", "file": "candidate_b.mp3"},
++        ]
++        meta["bpm"] = 100
++        meta["key"] = "C"
++        meta["status"] = "choosing"
++        store.save_meta(jid, meta)
++        apply_layers_to_output(meta, "candidate_a.mp3", kind="candidate-a")
++        apply_layers_to_output(meta, "candidate_b.mp3", kind="candidate-b")
++        store.save_meta(jid, meta)
++
++        hashes = []
++        for choice in ("a", "b", "a"):
++            res = self.client.post(
++                f"/api/journey/{jid}/pick-final",
++                headers=self.ha,
++                json={"choice": choice},
++            )
++            self.assertEqual(res.status_code, 200, res.text)
++            final = out / "final.mp3"
++            base = out / "final.base.mp3"
++            src_base = out / f"candidate_{choice}.base.mp3"
++            self.assertEqual(sha256_file(base), sha256_file(src_base), choice)
++            hashes.append(
++                {
++                    "choice": choice,
++                    "base": sha256_file(base)[:12],
++                    "final": sha256_file(final)[:12],
++                    "download": hashlib.sha256(
++                        self.client.get(f"/api/journey/{jid}/audio/final").content
++                    ).hexdigest()[:12],
++                    "share": hashlib.sha256(
++                        self.client.get(f"/api/share/{store.load_meta(jid)['slug']}/audio").content
++                    ).hexdigest()[:12],
++                    "src_base": sha256_file(src_base)[:12],
++                }
++            )
++        self.assertEqual(hashes[0]["src_base"], hashes[2]["src_base"])
++        self.assertNotEqual(hashes[0]["src_base"], hashes[1]["src_base"])
++        self.assertEqual(hashes[0]["download"], hashes[0]["share"])
++        (Path(self.tmp.name) / "candidate-switch.json").write_text(
++            json.dumps(hashes, ensure_ascii=False, indent=2), encoding="utf-8"
++        )
++
++    def test_flag_off_new_vs_old_and_restore(self):
++        j = self._new_journey(self.ha)
++        jid = j["id"]
++        self.assertEqual(self._upload(jid, self.ha, "wave", "rhythm", synth_rhythm()).status_code, 200)
++        out = store.output_dir(jid)
++        write_tone_mp3(out / "final.mp3", 246.94, 5.0)
++        shutil.copy2(out / "final.mp3", out / "final.base.mp3")
++        meta = store.load_meta(jid)
++        meta["final_file"] = "final.mp3"
++        meta["share_public"] = True
++        meta["bpm"] = 90
++        store.save_meta(jid, meta)
++        apply_layers_to_output(meta, "final.mp3", kind="final")
++        store.save_meta(jid, meta)
++        mixed_hash = sha256_file(out / "final.mp3")
++        base_hash = sha256_file(out / "final.base.mp3")
++        self.assertNotEqual(mixed_hash, base_hash)
++
++        os.environ["JOURNEY_RECORDING_LAYERS"] = "0"
++        try:
++            # 停用前已存在的成品：未還原則仍讀混音檔
++            play = hashlib.sha256(self.client.get(f"/api/journey/{jid}/audio/final").content).hexdigest()
++            share = hashlib.sha256(self.client.get(f"/api/share/{meta['slug']}/audio").content).hexdigest()
++            self.assertEqual(play, mixed_hash)
++            self.assertEqual(share, mixed_hash)
++
++            restored = self.client.post(f"/api/journey/{jid}/layers/restore", headers=self.ha)
++            self.assertEqual(restored.status_code, 200, restored.text)
++            self.assertEqual(sha256_file(out / "final.mp3"), base_hash)
++            play2 = hashlib.sha256(self.client.get(f"/api/journey/{jid}/audio/final").content).hexdigest()
++            self.assertEqual(play2, base_hash)
++
++            # 停用後的新輸出：寫入乾淨檔並呼叫混音應維持底檔
++            write_tone_mp3(out / "preview.mp3", 300.0, 4.0)
++            meta = store.load_meta(jid)
++            meta["preview_file"] = "preview.mp3"
++            store.save_meta(jid, meta)
++            apply_layers_to_output(meta, "preview.mp3", kind="preview")
++            self.assertFalse((out / "preview.base.mp3").exists())
++            preview_hash = sha256_file(out / "preview.mp3")
++            decoded, _ = decode_audio(out / "preview.mp3")
++            self.assertGreater(len(decoded), 1000)
++            self.assertEqual(preview_hash, sha256_file(out / "preview.mp3"))
++        finally:
++            os.environ["JOURNEY_RECORDING_LAYERS"] = "1"
++
++        remix = self.client.post(f"/api/journey/{jid}/layers/remix", headers=self.ha)
++        self.assertEqual(remix.status_code, 200, remix.text)
++        self.assertNotEqual(sha256_file(out / "final.mp3"), base_hash)
++
++    def test_mix_interrupt_keeps_base(self):
++        j = self._new_journey(self.ha)
++        jid = j["id"]
++        self.assertEqual(self._upload(jid, self.ha, "wave", "rhythm", synth_rhythm()).status_code, 200)
++        out = store.output_dir(jid)
++        write_tone_mp3(out / "final.mp3", 200.0, 4.0)
++        shutil.copy2(out / "final.mp3", out / "final.base.mp3")
++        meta = store.load_meta(jid)
++        meta["final_file"] = "final.mp3"
++        store.save_meta(jid, meta)
++        before = sha256_file(out / "final.base.mp3")
++        with patch("app.journey.layers.mix_layers_onto_base", side_effect=RuntimeError("boom")):
++            apply_layers_to_output(meta, "final.mp3", kind="final")
++        self.assertEqual(sha256_file(out / "final.mp3"), before)
++
++    def test_settings_remix_does_not_need_generation(self):
++        j = self._new_journey(self.ha)
++        jid = j["id"]
++        self.assertEqual(self._upload(jid, self.ha, "wave", "rhythm", synth_rhythm()).status_code, 200)
++        out = store.output_dir(jid)
++        write_tone_mp3(out / "final.mp3", 210.0, 5.0)
++        shutil.copy2(out / "final.mp3", out / "final.base.mp3")
++        meta = store.load_meta(jid)
++        meta["final_file"] = "final.mp3"
++        meta["notes"] = [{"midi": 60, "start": 0, "end": 0.4}]
++        meta["lyrics"] = {"title": "測試", "verse": "海", "chorus": "風"}
++        meta["ai_singer_id"] = "female_warm"
++        store.save_meta(jid, meta)
++        apply_layers_to_output(meta, "final.mp3", kind="final")
++        store.save_meta(jid, meta)
++        first = sha256_file(out / "final.mp3")
++        with patch("app.voice.acestep.generate_candidates") as gen:
++            res = self.client.post(
++                f"/api/journey/{jid}/layers/settings",
++                headers=self.ha,
++                json={"rhythm_gain": 0.18, "rhythm_mute": False},
++            )
++            self.assertEqual(res.status_code, 200, res.text)
++            gen.assert_not_called()
++        self.assertNotEqual(sha256_file(out / "final.mp3"), first)
++        mute = self.client.post(
++            f"/api/journey/{jid}/layers/settings",
++            headers=self.ha,
++            json={"rhythm_mute": True},
++        )
++        self.assertEqual(mute.status_code, 200, mute.text)
++
++    def test_queue_stub_finalize_preview_off_and_on(self):
++        from app.journey import service
++        from app.voice.singer_templates import SINGER_TEMPLATES
++
++        singer_id = next(iter(SINGER_TEMPLATES))
++        j = self._new_journey(self.ha)
++        jid = j["id"]
++        self.assertEqual(self._upload(jid, self.ha, "wave", "rhythm", synth_rhythm()).status_code, 200)
++        meta = store.load_meta(jid)
++        meta["notes"] = [{"midi": 69, "start": 0.0, "end": 0.4, "velocity": 90}]
++        meta["lyrics"] = {"title": "測試歌", "verse": "南方澳的風", "chorus": "把海唱進歌裡"}
++        meta["ai_singer_id"] = singer_id
++        meta["bpm"] = 90
++        meta["key"] = "A"
++        meta["status"] = "style"
++        store.save_meta(jid, meta)
++
++        calls = {"n": 0}
++
++        def fake_generate(**kwargs):
++            calls["n"] += 1
++            out_dir = Path(kwargs["out_dir"])
++            wav = out_dir / "stub.wav"
++            sr = 44100
++            t = np.arange(int(sr * 5.0)) / sr
++            freq = 280 + calls["n"] * 20
++            audio = (0.2 * np.sin(2 * np.pi * freq * t)).astype(np.float32)
++            sf.write(str(wav), audio, sr)
++            return [{"path": str(wav), "seed": calls["n"]}]
++
++        preview_calls = {"n": 0}
++
++        def fake_arrange(meta, **kwargs):
++            preview_calls["n"] += 1
++            path = store.output_dir(meta["id"]) / "arrange-preview.wav"
++            sr = 44100
++            t = np.arange(int(sr * 4.0)) / sr
++            sf.write(str(path), (0.15 * np.sin(2 * np.pi * 250 * t)).astype(np.float32), sr)
++            return str(path)
++
++        with patch("app.voice.acestep.is_available", return_value=True), patch(
++            "app.voice.acestep.generate_candidates", side_effect=fake_generate
++        ), patch.object(service, "PREVIEW_ENABLED", False), patch.object(
++            service, "_render_arrangement", side_effect=fake_arrange
++        ):
++            started = self.client.post(f"/api/journey/{jid}/finalize", headers=self.ha)
++            self.assertEqual(started.status_code, 200, started.text)
++            done = None
++            for _ in range(40):
++                poll = self.client.get(f"/api/journey/{jid}", headers=self.ha)
++                self.assertEqual(poll.status_code, 200, poll.text)
++                done = poll.json()
++                if done.get("status") in ("done", "error"):
++                    break
++                time.sleep(0.15)
++            self.assertEqual(done.get("status"), "done", done)
++            self.assertEqual(calls["n"], 1)
++            self.assertEqual(preview_calls["n"], 0)
++            final = store.output_dir(jid) / "final.mp3"
++            self.assertTrue(final.exists())
++            self.assertTrue((store.output_dir(jid) / "final.base.mp3").exists())
++            dl = self.client.get(f"/api/journey/{jid}/audio/final")
++            sh = self.client.get(f"/api/share/{done['slug']}/audio")
++            self.assertEqual(dl.status_code, 200)
++            self.assertEqual(sh.status_code, 200)
++            self.assertEqual(hashlib.sha256(dl.content).hexdigest(), hashlib.sha256(sh.content).hexdigest())
++
++        # 預覽開：只重做預覽，不應再呼叫 ACE
++        meta = store.load_meta(jid)
++        meta["preview_file"] = None
++        store.save_meta(jid, meta)
++        with patch.object(service, "_render_arrangement", side_effect=fake_arrange), patch(
++            "app.voice.acestep.generate_candidates"
++        ) as gen:
++            remake = self.client.post(f"/api/journey/{jid}/preview/remake", headers=self.ha)
++            self.assertEqual(remake.status_code, 200, remake.text)
++            gen.assert_not_called()
++            self.assertGreaterEqual(preview_calls["n"], 1)
++            self.assertTrue((store.output_dir(jid) / "preview.mp3").exists() or remake.json().get("preview_url"))
++
++        # 聲紋出口：沒有授權聲紋素材，只驗混音出口替身
++        out = store.output_dir(jid)
++        write_tone_mp3(out / "final-voice.mp3", 305.0, 4.0)
++        meta = store.load_meta(jid)
++        meta["final_voice_file"] = "final-voice.mp3"
++        store.save_meta(jid, meta)
++        apply_layers_to_output(meta, "final-voice.mp3", kind="final-voice")
++        store.save_meta(jid, meta)
++        voice = self.client.get(f"/api/journey/{jid}/audio/final-voice")
++        share_voice = self.client.get(f"/api/share/{store.load_meta(jid)['slug']}/audio-voice")
++        self.assertEqual(voice.status_code, 200)
++        self.assertEqual(share_voice.status_code, 200)
++        self.assertEqual(hashlib.sha256(voice.content).hexdigest(), hashlib.sha256(share_voice.content).hexdigest())
++
++    def test_stale_job_does_not_clobber_rerecord(self):
++        j = self._new_journey(self.ha)
++        jid = j["id"]
++        self.assertEqual(self._upload(jid, self.ha, "wave", "rhythm", synth_rhythm()).status_code, 200)
++        stale = store.load_meta(jid)
++        self.assertEqual(self._upload(jid, self.ha, "wave", "rhythm", synth_rhythm_alt()).status_code, 200)
++        from app.journey.layers import merge_live_layer_state
++
++        merge_live_layer_state(stale)
++        live = store.load_meta(jid)
++        self.assertEqual(stale.get("layers_version"), live.get("layers_version"))
++        live_sound = next(s for s in live["sounds"] if s.get("role") == "rhythm")
++        stale_sound = next(s for s in stale["sounds"] if s.get("role") == "rhythm")
++        self.assertEqual(stale_sound.get("version"), live_sound.get("version"))
++
++
++class Phase2OutputTimingTests(unittest.TestCase):
++    def _measure(self, rhythm_audio: np.ndarray, expected: list[float], label: str) -> dict:
++        with tempfile.TemporaryDirectory() as td:
++            td = Path(td)
++            base = td / "base.wav"
++            rhythm = td / "rhythm.wav"
++            sr = 44100
++            t = np.arange(int(sr * 8.0)) / sr
++            tone = np.stack([0.04 * np.sin(2 * np.pi * 196 * t)] * 2, axis=1).astype(np.float32)
++            sf.write(str(base), tone, sr)
++            _write_wav(rhythm, rhythm_audio, sr)
++            analysis = analyze_file(str(rhythm), "rhythm")
++            self.assertTrue(analysis.get("usable"), analysis)
++            mix, mix_sr, info = mix_layers_onto_base(
++                base,
++                rhythm={"path": str(rhythm), "analysis": analysis},
++                song_bpm=None,
++                settings={
++                    "enabled": True,
++                    "rhythm_gain": 0.55,
++                    "melody_gain": 0.16,
++                    "rhythm_mute": False,
++                    "melody_mute": False,
++                    "rhythm_layout": "intro",
++                },
++            )
++            mixed = td / "mixed.wav"
++            sf.write(str(mixed), mix, mix_sr)
++            placed = float((info.get("rhythm") or {}).get("placed_at") or 0)
++            clip_start = float((info.get("rhythm") or {}).get("source_start") or 0)
++            scale = float(((info.get("rhythm") or {}).get("scale") or {}).get("scale") or 1)
++            source_events = [e["time"] for e in analysis["events"]]
++            mapped = [placed + (t0 - clip_start) / scale for t0 in source_events]
++            detected = detect_hits_in_residual(mixed, base, max(0, placed - 0.05), placed + 2.6)
++            rows = []
++            self.assertEqual(len(source_events), 5, (label, source_events))
++            self.assertGreaterEqual(len(detected), 5, (label, detected, mapped))
++            used = set()
++            for i, (src_t, exp) in enumerate(zip(source_events, mapped)):
++                # 找最近實測
++                best = min(range(len(detected)), key=lambda k: abs(detected[k] - exp) if k not in used else 9)
++                used.add(best)
++                err = abs(detected[best] - exp)
++                rows.append(
++                    {
++                        "i": i + 1,
++                        "source": round(src_t, 4),
++                        "mapped": round(exp, 4),
++                        "measured": round(detected[best], 4),
++                        "error_ms": round(err * 1000, 1),
++                    }
++                )
++                self.assertLessEqual(err, 0.08, (label, rows[-1], detected, mapped))
++            # 長停頓仍在
++            gaps = np.diff([r["measured"] for r in rows])
++            self.assertGreater(max(gaps), 0.45, (label, gaps))
++            extra = [d for d in detected if all(abs(d - r["measured"]) > 0.05 for r in rows)]
++            return {"label": label, "placed_at": placed, "rows": rows, "extra": extra, "detected": detected}
++
++    def test_t02_output_two_patterns(self):
++        a = self._measure(synth_rhythm(), [0.20, 0.42, 1.15, 1.36, 1.58], "pattern-a")
++        b = self._measure(synth_rhythm_alt(), [0.18, 0.95, 1.18, 1.72, 1.94], "pattern-b")
++        self.assertNotEqual([r["source"] for r in a["rows"]], [r["source"] for r in b["rows"]])
++        out = ROOT / "docs" / "phase2" / "t02-output.json"
++        out.write_text(json.dumps({"a": a, "b": b}, ensure_ascii=False, indent=2), encoding="utf-8")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_recording_layers.py b/tests/test_recording_layers.py
+new file mode 100644
+index 0000000..a283a6f
+--- /dev/null
++++ b/tests/test_recording_layers.py
+@@ -0,0 +1,163 @@
++"""雙軌收音：節奏事件、旋律短句、混音不疊加。"""
++from __future__ import annotations
++
++import os
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++import numpy as np
++import soundfile as sf
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT))
++
++from app.audio.mix_layers import mix_layers_onto_base, write_mix_atomic
++from app.audio.recording_layers import analyze_file, detect_rhythm_events, load_mono
++from app.journey.layers import sound_filename, sound_key
++
++
++def _write_wav(path: Path, audio: np.ndarray, sr: int = 44100) -> None:
++    sf.write(str(path), audio.astype(np.float32), sr)
++
++
++def synth_rhythm(sr: int = 44100) -> np.ndarray:
++    """兩下、停一下、再三下。"""
++    dur = 2.4
++    x = np.zeros(int(sr * dur), dtype=np.float32)
++    times = [0.20, 0.42, 1.15, 1.36, 1.58]
++    strengths = [0.9, 0.55, 0.85, 0.5, 0.8]
++    for t, s in zip(times, strengths):
++        i = int(t * sr)
++        n = int(0.045 * sr)
++        env = np.hanning(n).astype(np.float32) * s
++        click = env * np.sin(2 * np.pi * 1800 * np.arange(n) / sr).astype(np.float32)
++        x[i : i + n] += click[: max(0, min(n, len(x) - i))]
++    return x
++
++
++def synth_melody(sr: int = 44100) -> np.ndarray:
++    notes = [(392.00, 0.28), (0, 0.16), (493.88, 0.32), (440.00, 0.30)]  # G B A with rest
++    parts = []
++    for freq, dur in notes:
++        n = int(sr * dur)
++        t = np.arange(n) / sr
++        if freq <= 0:
++            parts.append(np.zeros(n, dtype=np.float32))
++        else:
++            env = np.linspace(0, 1, int(0.02 * sr)).tolist() + [1] * max(0, n - int(0.04 * sr))
++            env = np.array(env + list(np.linspace(1, 0, n - len(env))), dtype=np.float32)[:n]
++            parts.append((0.35 * env * np.sin(2 * np.pi * freq * t)).astype(np.float32))
++    return np.concatenate(parts)
++
++
++def synth_base(sr: int = 44100, seconds: float = 8.0) -> np.ndarray:
++    t = np.arange(int(sr * seconds)) / sr
++    tone = 0.12 * np.sin(2 * np.pi * 220 * t)
++    stereo = np.stack([tone, tone], axis=1).astype(np.float32)
++    return stereo
++
++
++class RecordingLayerTests(unittest.TestCase):
++    def test_slot_role_keys_stable(self):
++        self.assertEqual(sound_filename("wave", "melody"), "wave-melody.wav")
++        self.assertEqual(sound_filename("wave", None), "wave.wav")
++        self.assertNotEqual(sound_key("wave", "melody"), sound_key("wave", "rhythm"))
++
++    def test_rhythm_keeps_five_hits_and_pause(self):
++        audio = synth_rhythm()
++        det = detect_rhythm_events(audio, 44100)
++        self.assertTrue(det["usable"], det.get("reason"))
++        times = [e["time"] for e in det["events"]]
++        self.assertEqual(len(times), 5, times)
++        expected = [0.20, 0.42, 1.15, 1.36, 1.58]
++        for got, exp in zip(times, expected):
++            self.assertLessEqual(abs(got - exp), 0.06, (got, exp, times))
++        gaps = np.diff(times)
++        self.assertGreater(gaps[1], 0.55)  # 長停頓還在
++
++    def test_silence_rejected(self):
++        audio = np.zeros(44100, dtype=np.float32)
++        det = detect_rhythm_events(audio, 44100)
++        self.assertFalse(det["usable"])
++
++    def test_melody_phrase_detects_notes(self):
++        with tempfile.TemporaryDirectory() as td:
++            path = Path(td) / "mel.wav"
++            _write_wav(path, synth_melody())
++            result = analyze_file(str(path), "melody")
++            self.assertTrue(result["usable"], result.get("reason"))
++            self.assertGreaterEqual(len(result.get("notes") or []), 2)
++
++    def test_mix_does_not_get_louder_when_repeated(self):
++        with tempfile.TemporaryDirectory() as td:
++            td = Path(td)
++            base = td / "base.wav"
++            rhythm = td / "rhythm.wav"
++            melody = td / "melody.wav"
++            _write_wav(base, synth_base())
++            _write_wav(rhythm, synth_rhythm())
++            _write_wav(melody, synth_melody())
++            r_an = analyze_file(str(rhythm), "rhythm")
++            m_an = analyze_file(str(melody), "melody")
++            settings = {"enabled": True, "rhythm_gain": 0.3, "melody_gain": 0.28, "rhythm_mute": False, "melody_mute": False}
++            mix1, sr, _ = mix_layers_onto_base(
++                base,
++                rhythm={"path": str(rhythm), "analysis": r_an},
++                melody={"path": str(melody), "analysis": m_an},
++                song_bpm=100,
++                song_key="A",
++                settings=settings,
++            )
++            out1 = td / "mix1.wav"
++            sf.write(str(out1), mix1, sr)
++            mix2, _, _ = mix_layers_onto_base(
++                base,
++                rhythm={"path": str(rhythm), "analysis": r_an},
++                melody={"path": str(melody), "analysis": m_an},
++                song_bpm=100,
++                song_key="A",
++                settings=settings,
++            )
++            rms1 = float(np.sqrt(np.mean(mix1 ** 2)))
++            rms2 = float(np.sqrt(np.mean(mix2 ** 2)))
++            self.assertAlmostEqual(rms1, rms2, places=5)
++            base_audio, _ = load_mono(str(base))
++            self.assertGreater(rms1, float(np.sqrt(np.mean(base_audio ** 2))) * 0.9)
++            _, _, info = mix_layers_onto_base(
++                base,
++                rhythm={"path": str(rhythm), "analysis": r_an},
++                melody={"path": str(melody), "analysis": m_an},
++                song_bpm=100,
++                song_key="A",
++                settings=settings,
++            )
++            rhythm_at = (info.get("rhythm") or {}).get("placed_at") or 0
++            melody_at = (info.get("melody") or {}).get("placed_at") or 0
++            self.assertLess(rhythm_at, 6.5)
++            self.assertLess(melody_at, 6.5)
++
++    def test_feature_flag_off_returns_base(self):
++        os.environ["JOURNEY_RECORDING_LAYERS"] = "0"
++        try:
++            with tempfile.TemporaryDirectory() as td:
++                td = Path(td)
++                base = td / "base.wav"
++                rhythm = td / "rhythm.wav"
++                _write_wav(base, synth_base())
++                _write_wav(rhythm, synth_rhythm())
++                mix, _, report = mix_layers_onto_base(
++                    base,
++                    rhythm={"path": str(rhythm), "analysis": analyze_file(str(rhythm), "rhythm")},
++                    settings={"enabled": True, "rhythm_gain": 0.4, "melody_gain": 0.3, "rhythm_mute": False, "melody_mute": False},
++                )
++                self.assertTrue(report.get("bypassed"))
++                decoded, _ = sf.read(str(base), always_2d=True)
++                self.assertEqual(mix.shape[0], decoded.shape[0])
++        finally:
++            os.environ["JOURNEY_RECORDING_LAYERS"] = "1"
++
++
++if __name__ == "__main__":
++    unittest.main()
