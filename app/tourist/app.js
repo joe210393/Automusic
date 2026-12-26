@@ -12,7 +12,31 @@
   let selectedSinger = null;
   let singerCatalog = [];
   let activeSlot = null;
-  let activeRole = "melody";
+  let activeRole = "rhythm";
+  let composeBusy = false;
+  let soundUploading = false;
+  let recordingStarting = false;
+  let retryLyricsMode = "compose";
+  let composePollId = 0;
+
+  const SOUND_STAGES = {
+    rhythm: {
+      step: "第一關", title: "🥁 找到你的節奏", name: "節奏",
+      lead: "在旅途中找一段有節奏的聲音，也可以自己敲出節奏。",
+      hint: "敲出自己的節奏，中間可以停一下",
+    },
+    melody: {
+      step: "第二關", title: "🎵 找到你的旋律", name: "旋律",
+      lead: "尋找有高低變化的聲音，讓這首歌多一段你的旋律。",
+      hint: "敲一小段有高低變化的聲音",
+    },
+    environment: {
+      step: "第三關", title: "🌿 找到環境的聲音", name: "環境聲",
+      lead: "靜靜錄下身邊的流水、海浪或風聲，盡量避開說話聲。",
+      hint: "持續錄下自然環境的聲音",
+    },
+  };
+  const SOUND_ORDER = ["rhythm", "melody", "environment"];
   let mediaRecorder = null;
   let chunks = [];
   let lastBlob = null;
@@ -42,16 +66,35 @@
     result: $("screen-result"),
   };
 
-  const STEP_ORDER = ["route", "collect", "story", "mood", "compose", "voice", "result"];
+  const STEP_ORDER = ["route", "rhythm", "melody", "environment", "story", "mood", "compose", "voice", "result"];
   const LANDING = new Set(["hub", "station"]);
 
+  function hasCompleteLyrics(meta = journey) {
+    const ly = meta?.lyrics;
+    return !!ly && ly.source === "lm_studio" && window.TravelLyrics.complete(ly) && !meta.lyrics_stale;
+  }
+
+  function sameLyrics(a, b) {
+    if (!a || !b) return false;
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+    return [...keys].every((k) => JSON.stringify(a[k]) === JSON.stringify(b[k]));
+  }
+
+  function isConfirmed(meta = journey) {
+    return hasCompleteLyrics(meta) && sameLyrics(meta.confirmed_lyrics, meta.lyrics);
+  }
+
   function show(name) {
+    if (name === "voice" && journey && journey.status !== "finalizing" && !journey.final_file && !isConfirmed()) {
+      showComposeFromMeta();
+      return;
+    }
     Object.values(screens).forEach((el) => el && el.classList.remove("active"));
     if (screens[name]) screens[name].classList.add("active");
     document.body.classList.toggle("is-flow", !LANDING.has(name));
     const rail = $("stepRail");
     if (rail) {
-      const idx = STEP_ORDER.indexOf(name);
+      const idx = STEP_ORDER.indexOf(name === "collect" ? activeRole : name);
       rail.querySelectorAll("li").forEach((li) => {
         const step = li.dataset.step;
         const si = STEP_ORDER.indexOf(step);
@@ -242,9 +285,7 @@
   }
 
   function roleHint(role) {
-    return role === "rhythm"
-      ? "敲出自己的節奏，中間可以停一下"
-      : "敲一小段有高低變化的聲音";
+    return (SOUND_STAGES[role] || SOUND_STAGES.rhythm).hint;
   }
 
   function findSound(slot, role) {
@@ -254,9 +295,7 @@
 
   function stopCollectPlayback() {
     const preview = $("collectPreview");
-    if (preview) {
-      preview.pause();
-    }
+    if (preview) preview.pause();
   }
 
   async function leaveCollectTrack() {
@@ -269,86 +308,111 @@
   }
 
   function setActiveRole(role) {
-    activeRole = role === "rhythm" ? "rhythm" : "melody";
+    activeRole = SOUND_STAGES[role] ? role : "rhythm";
     $("btnRoleMelody")?.classList.toggle("is-active", activeRole === "melody");
     $("btnRoleRhythm")?.classList.toggle("is-active", activeRole === "rhythm");
     if ($("collectRoleHint")) $("collectRoleHint").textContent = roleHint(activeRole);
     refreshSoundBoxState();
   }
 
-  function setupSoundBox() {
-    const box = $("soundBox");
-    box.innerHTML = "";
-    const tasks = (selectedRoute && selectedRoute.soundTasks) || [
-      { id: "sound1", label: "第一個聲音" },
-      { id: "sound2", label: "第二個聲音" },
-      { id: "sound3", label: "第三個聲音" },
-    ];
-    activeSlot = tasks[0].id;
-    tasks.forEach((t, i) => {
-      const row = document.createElement("div");
-      row.className = "sound-slot";
-      row.dataset.slot = t.id;
-      row.innerHTML = `<div><strong>${i + 1}. ${t.label}</strong><div class="status" data-state>尚未收集</div><span class="role-state" data-roles></span></div><button class="secondary" type="button">選擇</button>`;
-      row.addEventListener("click", async () => {
-        await leaveCollectTrack();
-        activeSlot = t.id;
-        $("collectSlotHint").textContent = `正在收集：${t.label}`;
-        box.querySelectorAll(".sound-slot").forEach((s) => {
-          s.classList.toggle("is-active", s.dataset.slot === activeSlot);
-        });
-        refreshSoundBoxState();
-      });
-      box.appendChild(row);
-    });
-    const first = box.querySelector(".sound-slot");
-    if (first) first.classList.add("is-active");
-    $("collectLead").textContent = selectedRoute
-      ? `${selectedRoute.label}：每個任務都可以錄旋律和節奏，單軌也能繼續。`
-      : "找一個最能代表今天的聲音。";
-    $("collectSlotHint").textContent = `正在收集：${tasks[0].label}`;
+  function resetRecordingPreview() {
+    lastBlob = null;
+    $("btnKeep").disabled = true;
+    $("btnPlayLast").disabled = true;
+    const preview = $("collectPreview");
+    preview.pause();
+    preview.removeAttribute("src");
+    preview.style.display = "none";
+    setRecUi(false);
+  }
+
+  function setupSoundBox(role) {
+    if (role && SOUND_STAGES[role]) activeRole = role;
+    else if (!role) activeRole = "rhythm";
+    const stage = SOUND_STAGES[activeRole];
+    const existing = (journey?.sounds || []).filter((s) => s.role === activeRole);
+    const dedicated = `game-${activeRole}`;
+    const current = existing.find((s) => s.slot === dedicated) || existing[existing.length - 1];
+    activeSlot = current ? current.slot : dedicated;
+    $("collectStep").textContent = stage.step;
+    $("collectTitle").textContent = stage.title;
+    $("collectLead").textContent = `${selectedRoute?.label ? selectedRoute.label + "：" : ""}${stage.lead}`;
+    $("collectSlotHint").textContent = "";
+    resetRecordingPreview();
+    setStatus($("collectStatus"), "");
     setActiveRole(activeRole);
-    refreshSoundBoxState();
+  }
+
+  function collectionLocked() {
+    return recording || recordingStarting || soundUploading;
+  }
+
+  async function openSoundStage(role) {
+    if (collectionLocked()) {
+      setStatus($("collectStatus"), soundUploading ? "正在保存錄音，請稍候…" : "請先停止錄音", true);
+      return;
+    }
+    await leaveCollectTrack();
+    setupSoundBox(role);
+    show("collect");
   }
 
   function refreshSoundBoxState() {
+    if (!journey) return;
     const sounds = journey.sounds || [];
-    document.querySelectorAll("#soundBox .sound-slot").forEach((row) => {
-      const slot = row.dataset.slot;
-      const state = row.querySelector("[data-state]");
-      const roles = row.querySelector("[data-roles]");
-      const melody = sounds.find((s) => s.slot === slot && s.role === "melody");
-      const rhythm = sounds.find((s) => s.slot === slot && s.role === "rhythm");
-      const legacy = sounds.find((s) => s.slot === slot && !s.role);
-      const bits = [];
-      const layerState = journey.layers || {};
-      if (melody) bits.push(`旋律${layerState.melody || (melody.usable === false ? "未採用" : "可用")}`);
-      if (rhythm) bits.push(`節奏${layerState.rhythm || (rhythm.usable === false ? "未採用" : "可用")}`);
-      if (legacy) bits.push("舊版聲音 ✓");
-      if (melody || rhythm || legacy) {
-        row.classList.add("done");
-        state.textContent = "已收集 ✓";
-      } else {
-        row.classList.remove("done");
-        state.textContent = "尚未收集";
-      }
-      if (roles) roles.textContent = bits.join("　") || "可錄旋律或節奏";
-    });
-    const have = sounds.length;
-    $("btnCollectNext").disabled = have < 1;
     const current = findSound(activeSlot, activeRole);
-    if ($("btnPlayExtract")) $("btnPlayExtract").disabled = !(current && current.usable && current.filename);
-    if ($("btnDeleteRole")) $("btnDeleteRole").disabled = !current;
-    if (current && current.usable === false && current.skip_reason) {
-      setStatus($("collectStatus"), current.skip_reason);
+    const stage = SOUND_STAGES[activeRole];
+    const box = $("soundBox");
+    box.replaceChildren();
+    const row = document.createElement("div");
+    row.className = "sound-slot" + (current ? " done" : "");
+    row.dataset.slot = activeSlot || "";
+    const info = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = `我的${stage.name}`;
+    const state = document.createElement("div");
+    state.className = "status";
+    state.dataset.state = "";
+    if (current) {
+      const cls = current.content_class || current.analysis?.content_class;
+      const label = { rhythm: "節奏", melody: "旋律", environment: "環境聲" }[cls];
+      state.textContent = current.usable === false
+        ? (current.skip_reason || "這段聲音未採用，可以重新錄音")
+        : `已收集 ✓${label ? " · 依聲音內容歸類為" + label : ""}`;
+    } else {
+      state.textContent = "尚未收集";
     }
+    info.append(title, state);
+    row.appendChild(info);
+    box.appendChild(row);
+
+    const legacy = sounds.filter((s) => !s.role);
+    legacy.forEach((sound) => {
+      const old = document.createElement("p");
+      old.className = "hint";
+      old.textContent = `先前收集的聲音：${sound.label || "旅行聲音"}`;
+      box.appendChild(old);
+    });
+
+    const idx = SOUND_ORDER.indexOf(activeRole);
+    const last = idx === SOUND_ORDER.length - 1;
+    $("btnCollectNext").textContent = last
+      ? "下一關：這首歌想送給誰"
+      : `下一關：${SOUND_STAGES[SOUND_ORDER[idx + 1]].title.slice(3)}`;
+    $("btnCollectNext").disabled = collectionLocked() || (last ? sounds.length < 1 : !current);
+    $("btnSkipRole").textContent = "略過這一關";
+    $("btnSkipRole").disabled = collectionLocked();
+    $("recBtn").disabled = soundUploading || recordingStarting;
+    $("btnCollectBack").disabled = collectionLocked();
+    if ($("btnPlayExtract")) $("btnPlayExtract").disabled = !(current && current.usable && current.filename);
+    if ($("btnDeleteRole")) $("btnDeleteRole").disabled = !current || collectionLocked();
   }
 
   async function ensureJourney() {
     if (journey && journey.id) return journey;
     journey = await api("/api/journey", {
       method: "POST",
-      body: JSON.stringify({ destination: destId }),
+      body: JSON.stringify({ destination: destId, game_flow: true }),
     });
     localStorage.setItem(JOURNEY_KEY, journey.id);
     return journey;
@@ -364,11 +428,30 @@
     if (s === "voicing" || s === "finalizing") {
       return journey?.final_file ? "result" : "voice";
     }
-    if (s === "style") return "voice";
-    if (s === "preview" || s === "composing" || s === "error") return "compose";
+    if (s === "style") {
+      if (isConfirmed()) return "voice";
+      if (journey?.lyrics || journey?.lyrics_stale) return "compose";
+      return "mood";
+    }
+    if (s === "error") {
+      if (isConfirmed() && journey?.ai_singer_id) return "voice";
+      return "compose";
+    }
+    if (s === "preview" || s === "composing") return "compose";
     if (s === "story") return "mood";
     if (s === "collecting" || s === "route") return "collect";
     return "route";
+  }
+
+  function hydrateRecipients() {
+    const value = $("recipientInput").value.trim();
+    const buttons = [...document.querySelectorAll("#recipientChoices [data-recipient]")];
+    const standard = buttons.some((b) => b.dataset.recipient !== "其他" && b.dataset.recipient === value);
+    buttons.forEach((b) => {
+      const selected = b.dataset.recipient === value || (b.dataset.recipient === "其他" && !!value && !standard);
+      b.classList.toggle("selected", selected);
+      b.setAttribute("aria-pressed", String(selected));
+    });
   }
 
   function hydrateStoryFields() {
@@ -376,6 +459,9 @@
     if ($("nickname")) $("nickname").value = journey.nickname || "";
     if ($("keywordsInput")) $("keywordsInput").value = (journey.keywords || []).join("、");
     if ($("memory")) $("memory").value = journey.memory || "";
+    $("recipientInput").value = journey.recipient || "";
+    hydrateRecipients();
+    setStatus($("storyStatus"), "");
   }
 
   function hydrateRouteSelection() {
@@ -522,17 +608,7 @@
   }
 
   function fillLyrics(ly) {
-    $("verseText").textContent = ly.verse || "";
-    $("chorusText").textContent = ly.chorus || "";
-    const optional = [
-      ["prechorus", ly.prechorus || ly.pre_chorus || ""],
-      ["verse2", ly.verse2 || ""],
-      ["bridge", ly.bridge || ""],
-    ];
-    optional.forEach(([id, text]) => {
-      if ($(`${id}Text`)) $(`${id}Text`).textContent = text;
-      if ($(`${id}Block`)) $(`${id}Block`).hidden = !text;
-    });
+    window.TravelLyrics.render($("composeLyrics"), ly);
   }
 
   function setPreviewAudio(url) {
@@ -542,23 +618,88 @@
     if (has) $("previewAudio").src = url + (url.includes("?") ? "&" : "?") + "t=" + Date.now();
   }
 
+  function composeHeading(title, lead) {
+    $("composeIntro").hidden = !title;
+    $("composeHeading").textContent = title || "";
+    $("composeLead").textContent = lead || "";
+  }
+
+  function showLyricsError(message, mode = "compose", preserve = false) {
+    retryLyricsMode = mode;
+    $("composeProgress").style.display = "none";
+    $("composeRetryActions").hidden = false;
+    $("btnRetryLyrics").disabled = false;
+    if (!preserve) {
+      $("composeResult").style.display = "none";
+      $("composeSoundDetails").hidden = true;
+      composeHeading("歌詞創作未完成", "你收集的聲音和故事都還在，可以再試一次。");
+    }
+    setStatus($("composeStatus"), `歌詞創作失敗：${message || "請稍後再試"}`, true);
+  }
+
   function showComposeFromMeta() {
-    const ly = journey.lyrics || {};
     show("compose");
-    if (journey.preview_file || ly.title || ly.verse) {
+    $("composeProgress").style.display = "none";
+    $("composeRetryActions").hidden = true;
+    const ly = journey.lyrics || {};
+    if (journey.status === "composing") {
+      $("composeResult").style.display = "none";
+      $("composeSoundDetails").hidden = true;
+      composeHeading("📝 AI 正在為你寫歌詞…", "歌詞完成後會顯示在這裡。");
+      setStatus($("composeStatus"), "正在寫歌詞，請稍候…");
+      setComposeBusy(true);
+      waitForLyrics(journey.id);
+      return;
+    }
+    if (journey.lyrics_stale) {
+      showLyricsError("你修改了故事或音樂風格，請重新創作歌詞。", "compose");
+      return;
+    }
+    if (hasCompleteLyrics()) {
       $("composeResult").style.display = "block";
-      $("songTitle").textContent = `《${journey.title || ly.title || "旅行之歌"}》`;
+      composeHeading("", "");
+      $("songTitle").textContent = `《${ly.title}》`;
+      $("lyricsDedication").textContent = window.TravelLyrics.dedication(journey);
+      const personal = [...(journey.keywords || [])];
+      $("lyricsPersonal").textContent = personal.length ? `來自你的關鍵字：${personal.join("、")}` : "";
       fillLyrics(ly);
       fillEduPanel(journey);
+      $("composeSoundDetails").hidden = false;
       setPreviewAudio(journey.preview_file ? `/api/journey/${journey.id}/audio/preview` : null);
-      setStatus($("composeStatus"), journey.status === "error"
-        ? (journey.error || "上次創作失敗，可再試一次")
-        : "這是你上次的歌詞。喜歡就選歌手做成歌；「換一份歌詞」會重寫一次。");
-    } else {
-      $("composeResult").style.display = "none";
-      setStatus($("composeStatus"), "尚未完成創作。請選心情後再生成。");
-      renderMoods();
-      show("mood");
+      setStatus($("composeStatus"), journey.status === "error" && journey.error
+        ? journey.error
+        : "讀完歌詞，喜歡的話就選一位歌手，讓它唱給你聽。", journey.status === "error" && !!journey.error);
+      setupVoiceLines(ly);
+      $("btnToVoice").disabled = composeBusy;
+      return;
+    }
+    showLyricsError(journey.error || "尚未取得完整歌詞。", "compose");
+  }
+
+  async function waitForLyrics(id) {
+    const poll = ++composePollId;
+    let failures = 0;
+    while (poll === composePollId && journey?.id === id) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      if (poll !== composePollId || journey?.id !== id) return;
+      try {
+        const meta = await api(`/api/journey/${id}`);
+        if (poll !== composePollId || journey?.id !== id) return;
+        failures = 0;
+        if (meta.status !== "composing") {
+          journey = meta;
+          setComposeBusy(false);
+          showComposeFromMeta();
+          return;
+        }
+      } catch (e) {
+        failures += 1;
+        if (failures >= 5) {
+          setComposeBusy(false);
+          showLyricsError(e.message, "resume");
+          return;
+        }
+      }
     }
   }
 
@@ -634,6 +775,9 @@
         ? `演唱：${journey.ai_singer_label}`
         : "";
     }
+    const resultLyrics = journey.final_file && journey.confirmed_lyrics ? journey.confirmed_lyrics : ly;
+    window.TravelLyrics.render($("resultLyrics"), resultLyrics,
+      resultLyrics.title ? `完整歌詞｜《${resultLyrics.title}》` : "完整歌詞");
     renderPickFinal(journey);
     if (journey.final_file) {
       const url = `/api/journey/${journey.id}/audio/final?t=${Date.now()}`;
@@ -644,6 +788,7 @@
     syncVoiceVersionUi();
     setupResultVoiceprintUi();
     fillSoundTrace("result", journey);
+    $("resultSoundDetails").hidden = $("resultSoundTrace").hidden;
     journey.share_path = journey.share_public ? `/s/${journey.slug}` : journey.share_path;
     if (journey.status === "choosing") {
       setStatus($("resultStatus"), "先聽看看，選你喜歡的那一首。");
@@ -666,7 +811,9 @@
     const screen = screenForStatus(journey.status);
     if (screen === "collect") {
       if (selectedRoute) {
-        setupSoundBox();
+        const sounds = journey.sounds || [];
+        const next = SOUND_ORDER.find((role) => !sounds.some((s) => s.role === role)) || "environment";
+        setupSoundBox(next);
         show("collect");
       } else {
         show("route");
@@ -675,10 +822,8 @@
       renderMoods();
       show("mood");
     } else if (screen === "compose") {
-      if (selectedRoute) setupSoundBox();
       showComposeFromMeta();
     } else if (screen === "voice") {
-      if (selectedRoute) setupSoundBox();
       if (journey.status === "finalizing" && !journey.final_file) {
         resumeFinalizeWait();
       } else {
@@ -860,6 +1005,7 @@
     } finally {
       pcmChunks = [];
       chunks = [];
+      if (journey) refreshSoundBoxState();
     }
   }
 
@@ -872,6 +1018,9 @@
       setStatus($("collectStatus"), "請先點一個聲音空格再錄音", true);
       return;
     }
+    if (recordingStarting || soundUploading) return;
+    recordingStarting = true;
+    refreshSoundBoxState();
     try {
       recStream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -883,6 +1032,9 @@
     } catch (err) {
       setStatus($("collectStatus"), "無法使用麥克風，請允許權限後再試", true);
       throw err;
+    } finally {
+      recordingStarting = false;
+      refreshSoundBoxState();
     }
 
     chunks = [];
@@ -930,6 +1082,7 @@
 
     recording = true;
     setRecUi(true, 0);
+    refreshSoundBoxState();
     setStatus($("collectStatus"), "錄音中…再按一次停止");
     recTimerId = setInterval(() => {
       if (!recording) return;
@@ -944,6 +1097,10 @@
       setStatus($("collectStatus"), "旅程尚未建立，請返回重試", true);
       return;
     }
+    if (soundUploading) return;
+    soundUploading = true;
+    $("btnKeep").disabled = true;
+    refreshSoundBoxState();
     setStatus($("collectStatus"), "上傳中…");
     try {
       const wavBlob = lastBlob.type === "audio/wav"
@@ -954,13 +1111,15 @@
       fd.append("slot", activeSlot);
       fd.append("role", activeRole);
       const task = ((selectedRoute && selectedRoute.soundTasks) || []).find((t) => t.id === activeSlot);
-      if (task?.label) fd.append("label", `${task.label}・${activeRole === "rhythm" ? "節奏" : "旋律"}`);
+      const roleName = SOUND_STAGES[activeRole].name;
+      fd.append("label", task?.label ? `${task.label}・${roleName}` : roleName);
       const data = await api(`/api/journey/${journey.id}/sounds`, {
         method: "POST",
         body: fd,
         headers: authHeaders(),
       });
       journey.sounds = data.sounds;
+      lastBlob = null;
       refreshSoundBoxState();
       const saved = data.sound || findSound(activeSlot, activeRole);
       if (saved && saved.usable === false) {
@@ -971,7 +1130,11 @@
       }
       $("btnKeep").disabled = true;
     } catch (err) {
+      $("btnKeep").disabled = !lastBlob;
       setStatus($("collectStatus"), err.message || "上傳失敗", true);
+    } finally {
+      soundUploading = false;
+      refreshSoundBoxState();
     }
   }
 
@@ -1043,9 +1206,21 @@
     }
   }
 
+  let savingStory = false;
   async function saveStoryAndNext(keywords) {
+    if (savingStory) return;
+    const recipient = $("recipientInput").value.trim();
+    if (!recipient) {
+      setStatus($("storyStatus"), "請選擇或填寫這首歌想送給誰", true);
+      $("recipientInput").focus();
+      return;
+    }
+    savingStory = true;
+    $("btnStoryNext").disabled = true;
+    $("btnStoryAuto").disabled = true;
     try {
       const body = {
+        recipient,
         nickname: $("nickname").value.trim(),
         keywords,
         memory: $("memory").value.trim(),
@@ -1057,67 +1232,99 @@
       });
       journey = data.meta;
       persistJourney();
+      setStatus($("storyStatus"), "");
       renderMoods();
       show("mood");
     } catch (e) {
       setStatus($("storyStatus"), e.message, true);
+    } finally {
+      savingStory = false;
+      $("btnStoryNext").disabled = false;
+      $("btnStoryAuto").disabled = false;
     }
   }
 
-  function renderMoods(opts = {}) {
+  document.querySelectorAll("#recipientChoices [data-recipient]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const value = btn.dataset.recipient;
+      $("recipientInput").value = value === "其他" ? "" : value;
+      hydrateRecipients();
+      if (value === "其他") {
+        btn.classList.add("selected");
+        btn.setAttribute("aria-pressed", "true");
+        $("recipientInput").focus();
+      }
+      setStatus($("storyStatus"), "");
+    });
+  });
+  $("recipientInput").addEventListener("input", hydrateRecipients);
+
+  function renderMoods() {
     const list = $("moodList");
     list.innerHTML = "";
-    selectedMood = null;
-    $("btnMoodNext").disabled = true;
-    if ($("moodLead")) {
-      $("moodLead").textContent = opts.regen
-        ? "請重新選一個感覺，我們會換一版旋律、歌詞與伴奏。"
-        : "選一個感覺就好，不用懂音樂。";
-    }
-    if ($("btnMoodNext")) {
-      $("btnMoodNext").textContent = opts.regen ? "換一版創作" : "開始創作";
-    }
+    selectedMood = (destination?.moodStyles || []).find((m) => m.id === journey?.mood_id) || null;
+    $("btnMoodNext").disabled = !selectedMood;
+    $("moodLead").textContent = "選一種喜歡的音樂風格，AI 會為你寫下專屬歌詞。";
+    $("btnMoodNext").textContent = "AI 創作歌詞";
     (destination?.moodStyles || []).forEach((m) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "choice";
+      if (selectedMood?.id === m.id) btn.classList.add("selected");
+      btn.setAttribute("aria-pressed", String(selectedMood?.id === m.id));
       const moodIcon =
         m.id === "romance" ? "heart" : m.id === "surprise" ? "spark" : "music";
       btn.innerHTML = `${iconSvg(moodIcon)}<strong>${m.label}</strong><span>${m.blurb || ""}</span>`;
       btn.addEventListener("click", () => {
-        list.querySelectorAll(".choice").forEach((c) => c.classList.remove("selected"));
+        list.querySelectorAll(".choice").forEach((c) => {
+          c.classList.remove("selected");
+          c.setAttribute("aria-pressed", "false");
+        });
         btn.classList.add("selected");
+        btn.setAttribute("aria-pressed", "true");
         selectedMood = m;
         $("btnMoodNext").disabled = false;
-        setStatus($("moodStatus"), `已選「${m.label}」，按下按鈕開始換版創作。`);
+        setStatus($("moodStatus"), `已選「${m.label}」`);
       });
       list.appendChild(btn);
     });
-    setStatus($("moodStatus"), opts.regen ? "選好感覺後，創作大約需要一兩分鐘。" : "");
+    setStatus($("moodStatus"), "");
   }
 
   function setComposeBusy(busy) {
+    composeBusy = !!busy;
     document.body.classList.toggle("compose-busy", !!busy);
     if ($("btnMoodNext")) $("btnMoodNext").disabled = busy || !selectedMood;
     if ($("btnRegenLyrics")) $("btnRegenLyrics").disabled = !!busy;
     if ($("btnRemakePreview")) $("btnRemakePreview").disabled = !!busy;
-    if ($("btnToVoice")) $("btnToVoice").disabled = !!busy;
+    if ($("btnToVoice")) $("btnToVoice").disabled = !!busy || !hasCompleteLyrics();
+    if ($("btnRetryLyrics")) $("btnRetryLyrics").disabled = !!busy;
+    if ($("btnComposeBack")) $("btnComposeBack").disabled = !!busy;
   }
 
   async function runCompose() {
+    if (composeBusy) return;
     if (!selectedMood) {
-      setStatus($("moodStatus"), "請先選一個感覺", true);
+      setStatus($("moodStatus"), "請先選擇音樂風格", true);
       return;
     }
+    // Returning to the same style keeps lyrics the visitor has already received.
+    if (hasCompleteLyrics() && journey.mood_id === selectedMood.id && journey.status !== "error") {
+      showComposeFromMeta();
+      return;
+    }
+    const id = journey.id;
     show("compose");
     $("composeResult").style.display = "none";
+    $("composeSoundDetails").hidden = true;
+    $("composeRetryActions").hidden = true;
+    composeHeading("📝 AI 正在為你寫歌詞…", "你收集的聲音、想送給的人，還有今天的回憶，正在變成一首歌。");
     setComposeBusy(true);
     const ul = $("composeProgress");
     ul.style.display = "";
-    ul.innerHTML = ["整理旅行聲音", "分析旅行聲音", "寫成歌詞", "旅行歌曲誕生了"]
+    ul.innerHTML = ["整理旅行聲音", "分析旅行聲音", "寫成歌詞"]
       .map((t) => `<li>${t}</li>`).join("");
-    const first = ul.querySelector("li");
-    if (first) first.classList.add("active");
+    ul.querySelector("li")?.classList.add("active");
     setStatus($("composeStatus"), "正在寫歌詞，請稍候…（大約半分鐘）");
 
     let stepIdx = 0;
@@ -1133,41 +1340,78 @@
     }, 1400);
 
     try {
-      await api(`/api/journey/${journey.id}/mood`, {
+      await api(`/api/journey/${id}/mood`, {
         method: "POST",
         body: JSON.stringify({ mood_id: selectedMood.id }),
       });
-      const data = await api(`/api/journey/${journey.id}/compose`, { method: "POST", body: "{}" });
-      clearInterval(tick);
-      ul.querySelectorAll("li").forEach((li) => { li.classList.add("done"); li.classList.remove("active"); });
-      journey = data.meta || data;
+      const data = await api(`/api/journey/${id}/compose`, { method: "POST", body: "{}" });
+      const meta = data.meta || data;
+      if (journey?.id !== id) return;
+      journey = meta;
       persistJourney();
-      const ly = journey.lyrics || data.lyrics || {};
-      $("songTitle").textContent = `《${journey.title || ly.title || "旅行之歌"}》`;
-      fillLyrics(ly);
-      fillEduPanel(journey);
-      setPreviewAudio(data.preview_url || null);
-      $("composeResult").style.display = "block";
-      setStatus($("composeStatus"), "歌詞好了！喜歡就選 AI 歌手，唱成約三分鐘的完整歌；「換一份歌詞」會重寫一次。");
-      setupVoiceLines(ly);
-    } catch (e) {
-      clearInterval(tick);
-      setStatus($("composeStatus"), e.message, true);
-    } finally {
+      if (meta.status !== "preview" || !hasCompleteLyrics(meta)) {
+        throw new Error(meta.error || "尚未取得完整歌詞，請重試。");
+      }
       setComposeBusy(false);
+      showComposeFromMeta();
+    } catch (e) {
+      if (journey?.id === id) {
+        // A lost connection may occur after the server has saved the lyrics.
+        try {
+          const meta = await api(`/api/journey/${id}`);
+          if (journey?.id !== id) return;
+          journey = meta;
+          if (meta.status === "composing") {
+            setComposeBusy(false);
+            showComposeFromMeta();
+            return;
+          }
+        } catch (_) {}
+        showLyricsError(e.message, "compose");
+      }
+    } finally {
+      clearInterval(tick);
+      if (journey?.id !== id || journey?.status !== "composing") setComposeBusy(false);
     }
   }
 
-  function startRegenVersion() {
-    const audio = $("previewAudio");
-    if (audio) {
-      try { audio.pause(); } catch (_) {}
-      audio.removeAttribute("src");
-    }
+  async function regenerateLyrics() {
+    if (composeBusy || !journey?.id) return;
+    const id = journey.id;
+    const previous = journey.lyrics;
+    setComposeBusy(true);
+    $("composeRetryActions").hidden = true;
     $("composeResult").style.display = "none";
-    setStatus($("composeStatus"), "");
-    renderMoods({ regen: true });
-    show("mood");
+    composeHeading("📝 AI 正在為你寫另一份歌詞…", "請稍候，新的完整歌詞會顯示在這裡。");
+    setStatus($("composeStatus"), "正在換一份歌詞…");
+    try {
+      const data = await api(`/api/journey/${id}/lyrics/regenerate`, { method: "POST", body: "{}" });
+      const meta = await api(`/api/journey/${id}`);
+      if (journey?.id !== id) return;
+      journey = meta;
+      persistJourney();
+      if (!data.lyrics || !hasCompleteLyrics(meta)) {
+        throw new Error("尚未取得完整歌詞，請重試。");
+      }
+      setComposeBusy(false);
+      showComposeFromMeta();
+    } catch (e) {
+      if (journey?.id !== id) return;
+      try {
+        const meta = await api(`/api/journey/${id}`);
+        if (journey?.id !== id) return;
+        journey = meta;
+      } catch (_) {}
+      setComposeBusy(false);
+      if (hasCompleteLyrics() && previous) {
+        showComposeFromMeta();
+        showLyricsError(`${e.message} 你仍可閱讀上一份歌詞，或重新嘗試。`, "regenerate", true);
+      } else {
+        showLyricsError(e.message, journey.notes ? "regenerate" : "compose");
+      }
+    } finally {
+      if (journey?.id !== id || journey?.status !== "composing") setComposeBusy(false);
+    }
   }
 
   function setupVoiceLines(lyrics) {
@@ -1448,7 +1692,16 @@
     return singerCatalog;
   }
 
+  function setVoiceStage(generating) {
+    $("voiceStep").textContent = generating ? "第八步" : "第七步";
+    $("voiceHeading").textContent = generating ? "🎶 生成完整歌曲" : "🎤 選擇歌手";
+    $("screen-voice").classList.toggle("is-generating", !!generating);
+    const ly = journey?.confirmed_lyrics || journey?.lyrics;
+    $("confirmedSong").textContent = ly?.title ? `《${ly.title}》 · 將使用你確認的歌詞演唱` : "";
+  }
+
   async function renderSingers() {
+    setVoiceStage(false);
     await loadSingerCatalog();
     selectedSinger = singerCatalog.find((s) => s.id === journey?.ai_singer_id) || null;
     if (selectedSinger) selectedGender = selectedSinger.gender;
@@ -1813,6 +2066,11 @@
   }
 
   async function finalize() {
+    if (document.body.classList.contains("finalize-busy")) return;
+    if (!isConfirmed()) {
+      showComposeFromMeta();
+      return;
+    }
     if (!selectedSinger) {
       setStatus($("voiceStatus"), "請先選擇 AI 歌手", true);
       return;
@@ -1824,6 +2082,12 @@
       });
       return api(`/api/journey/${journey.id}/finalize`, { method: "POST", body: "{}" });
     });
+    if (!journey?.final_file) {
+      try {
+        journey = await api(`/api/journey/${journey.id}`);
+      } catch (_) {}
+      setVoiceStage(false);
+    }
   }
 
   /** 重新打開網頁時，伺服器還在做：只接回進度，不重送製作。 */
@@ -1834,6 +2098,7 @@
   }
 
   function runAiFinalizeJob(request) {
+    setVoiceStage(true);
     return runProgressJob({
       steps: AI_FINALIZE_STEPS,
       panelPrefix: "ai",
@@ -1852,7 +2117,7 @@
           ai_singer_id: data.ai_singer_id || selectedSinger?.id,
           ai_singer_label: data.ai_singer_label || selectedSinger?.label,
           lyrics: data.lyrics || journey.lyrics,
-          title: (data.lyrics && data.lyrics.title) || journey.title,
+          title: journey.title || (data.lyrics && data.lyrics.title),
           final_candidates: data.final_candidates || [],
           final_choice: data.final_choice || null,
         };
@@ -1937,7 +2202,23 @@
   });
 
   document.querySelectorAll("[data-back]").forEach((btn) => {
-    btn.addEventListener("click", () => show(btn.dataset.back));
+    btn.addEventListener("click", async () => {
+      const target = btn.dataset.back;
+      if (composeBusy || document.body.classList.contains("finalize-busy")) return;
+      if (target === "collect") {
+        await openSoundStage("environment");
+      } else if (target === "mood") {
+        renderMoods();
+        show("mood");
+      } else if (target === "story") {
+        hydrateStoryFields();
+        show("story");
+      } else if (target === "compose") {
+        showComposeFromMeta();
+      } else {
+        show(target);
+      }
+    });
   });
 
   // Only the authenticated, isolated review page opts in via its HTML.
@@ -2028,30 +2309,45 @@
       setStatus($("collectStatus"), err.message || "無法播放擷取結果", true);
     }
   });
+  async function advanceSoundStage() {
+    const idx = SOUND_ORDER.indexOf(activeRole);
+    if (idx < SOUND_ORDER.length - 1) {
+      await openSoundStage(SOUND_ORDER[idx + 1]);
+      return;
+    }
+    if (!(journey?.sounds || []).length) {
+      setStatus($("collectStatus"), "請至少收集一段聲音，才能繼續創作。可以返回前一關錄音。", true);
+      return;
+    }
+    await leaveCollectTrack();
+    hydrateStoryFields();
+    show("story");
+  }
+
   $("btnSkipRole")?.addEventListener("click", async () => {
-    if (!journey?.id || !activeSlot) {
-      setStatus($("collectStatus"), "至少收集一段聲音才能下一步", true);
+    if (!journey?.id || !activeSlot) return;
+    if (collectionLocked()) {
+      setStatus($("collectStatus"), "請先停止錄音或等待錄音保存完成", true);
       return;
     }
     const current = findSound(activeSlot, activeRole);
-    if (!current) {
-      setStatus($("collectStatus"), "至少收集一段聲音才能下一步", true);
-      return;
+    if (current) {
+      try {
+        const data = await api(`/api/journey/${journey.id}/sounds/${encodeURIComponent(activeSlot)}/skip?role=${activeRole}`, {
+          method: "POST",
+          body: "{}",
+        });
+        journey.sounds = data.sounds;
+        refreshSoundBoxState();
+      } catch (err) {
+        setStatus($("collectStatus"), err.message || "略過失敗", true);
+        return;
+      }
     }
-    try {
-      const data = await api(`/api/journey/${journey.id}/sounds/${encodeURIComponent(activeSlot)}/skip?role=${activeRole}`, {
-        method: "POST",
-        body: "{}",
-      });
-      journey.sounds = data.sounds;
-      refreshSoundBoxState();
-      setStatus($("collectStatus"), "已略過這軌，這段不會放進歌曲");
-    } catch (err) {
-      setStatus($("collectStatus"), err.message || "略過失敗", true);
-    }
+    await advanceSoundStage();
   });
   $("btnDeleteRole")?.addEventListener("click", async () => {
-    if (!journey?.id || !activeSlot) return;
+    if (!journey?.id || !activeSlot || collectionLocked()) return;
     try {
       const data = await api(`/api/journey/${journey.id}/sounds/${encodeURIComponent(activeSlot)}?role=${activeRole}`, {
         method: "DELETE",
@@ -2077,10 +2373,57 @@
     setStatus($("collectStatus"), "再錄一次吧");
   });
   $("btnKeep").addEventListener("click", () => keepRecording());
-  $("btnCollectNext").addEventListener("click", () => show("story"));
+  $("btnCollectNext").addEventListener("click", async () => {
+    if (collectionLocked()) return;
+    if (!$("btnKeep").disabled && lastBlob) {
+      setStatus($("collectStatus"), "請先按「就用這個」保存錄音，或選擇略過這一關。", true);
+      return;
+    }
+    await advanceSoundStage();
+  });
+  $("btnCollectBack").addEventListener("click", async () => {
+    if (collectionLocked()) return;
+    const idx = SOUND_ORDER.indexOf(activeRole);
+    if (idx > 0) {
+      await openSoundStage(SOUND_ORDER[idx - 1]);
+    } else {
+      await leaveCollectTrack();
+      show("route");
+    }
+  });
   $("btnMoodNext").addEventListener("click", () => runCompose());
   $("btnRemakePreview")?.addEventListener("click", () => remakePreview());
-  $("btnRegenLyrics").addEventListener("click", () => startRegenVersion());
+  $("btnRegenLyrics").addEventListener("click", () => regenerateLyrics());
+  $("btnRetryLyrics").addEventListener("click", async () => {
+    if (composeBusy || !journey?.id) return;
+    if (retryLyricsMode === "regenerate") {
+      await regenerateLyrics();
+      return;
+    }
+    try {
+      const meta = await api(`/api/journey/${journey.id}`);
+      journey = meta;
+      if (meta.status === "composing") {
+        showComposeFromMeta();
+        return;
+      }
+      if (retryLyricsMode === "resume" && meta.status === "preview" && hasCompleteLyrics(meta)) {
+        showComposeFromMeta();
+        return;
+      }
+      if (!selectedMood) hydrateMoodSelection();
+      if (!selectedMood) {
+        renderMoods();
+        show("mood");
+        return;
+      }
+      // Explicit retry always asks the local model for lyrics again.
+      journey = { ...journey, status: "error" };
+      await runCompose();
+    } catch (e) {
+      showLyricsError(e.message, retryLyricsMode);
+    }
+  });
 
   async function remakePreview() {
     if (!journey?.id) return;
@@ -2104,8 +2447,29 @@
     }
   }
   $("btnToVoice").addEventListener("click", async () => {
-    await renderSingers();
-    show("voice");
+    if (composeBusy || !journey?.id) return;
+    if (!hasCompleteLyrics()) {
+      showComposeFromMeta();
+      return;
+    }
+    const id = journey.id;
+    setComposeBusy(true);
+    try {
+      const data = await api(`/api/journey/${id}/lyrics/confirm`, {
+        method: "POST",
+        body: JSON.stringify({ lyrics: journey.lyrics }),
+      });
+      if (journey?.id !== id) return;
+      journey = data.meta;
+      persistJourney();
+      if (!isConfirmed()) throw new Error("歌詞確認失敗，請再試一次。");
+      await renderSingers();
+      show("voice");
+    } catch (e) {
+      setStatus($("composeStatus"), e.message || "歌詞確認失敗，請再試一次。", true);
+    } finally {
+      setComposeBusy(false);
+    }
   });
 
   $("btnFinalize").addEventListener("click", () => finalize());
@@ -2157,6 +2521,7 @@
     }
   });
   $("btnNewTrip").addEventListener("click", async () => {
+    composePollId += 1;
     journey = null;
     selectedRoute = null;
     selectedMood = null;

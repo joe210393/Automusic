@@ -201,10 +201,16 @@ def run_compose(journey_id: str) -> dict:
     }
     keywords = story_to_keywords(story, dest) or auto_keywords(meta, dest)
 
-    lyrics = _generate_lyrics(keywords, engine_style)
+    from app.journey import game_flow
+
+    lyrics = game_flow.lyrics_for_journey(meta, keywords, engine_style)
     llm_usage = lyrics.pop("llm_usage", None)
     meta["lyrics"] = lyrics
-    if lyrics.get("title") and not str(meta.get("title") or "").strip():
+    if meta.get("game_flow"):
+        game_flow.invalidate(meta)
+        meta["lyrics_stale"] = False
+        meta["title"] = str(lyrics.get("title") or "").strip()[:40]
+    elif lyrics.get("title") and not str(meta.get("title") or "").strip():
         meta["title"] = str(lyrics["title"]).strip()[:40]
     if llm_usage:
         try:
@@ -471,6 +477,9 @@ def run_finalize_ai(journey_id: str) -> dict:
     meta = store.load_meta(journey_id)
     if not meta.get("notes") or not meta.get("lyrics"):
         raise RuntimeError("請先完成創作")
+    from app.journey import game_flow
+
+    game_flow.require_confirmed(meta)
     if not is_valid_singer_id(meta.get("ai_singer_id")):
         raise RuntimeError("請先選擇 AI 歌手")
 
@@ -514,6 +523,7 @@ def run_finalize_ai(journey_id: str) -> dict:
             raise e
         raise RuntimeError("AI 唱歌製作失敗，請稍後再試") from e
 
+    game_flow.require_confirmed(meta)
     # 剛轉出的候選是乾淨底檔，先備份再混；同時改讀最新收音，避免舊工作覆寫重錄
     ensure_clean_base(out_dir, candidate["file"])
     merge_live_layer_state(meta)
@@ -663,7 +673,7 @@ def _route_label(dest: dict, route_id: Optional[str]) -> str:
     return ""
 
 
-def _generate_lyrics(keywords: List[str], style: str) -> dict:
+def _generate_lyrics(keywords: List[str], style: str, *, recipient: str = "", memory: str = "", strict: bool = False) -> dict:
     """複用 LM／模板作詞邏輯（與 /generate-lyrics-ai 相同策略）。"""
     from app.bridge.common import BridgeError, client_enabled
 
@@ -679,6 +689,11 @@ def _generate_lyrics(keywords: List[str], style: str) -> dict:
         "歌詞要像遊客會帶走的紀念，溫暖、有畫面，不要科技詞彙。\n\n"
         + system_prompt
     )
+
+    if recipient:
+        user_prompt += f"\n這首歌想送給：{recipient}。請把這份心意自然寫進歌詞。"
+    if memory:
+        user_prompt += f"\n旅人留下的回憶：{memory}"
 
     from app.ops.native_log import append_native_log, native_only
 
@@ -787,6 +802,9 @@ def _generate_lyrics(keywords: List[str], style: str) -> dict:
                 break
         if partial is not None:
             break
+
+    if strict and not native_only():
+        raise RuntimeError("本機 LM Studio 未能完成完整歌詞，請重試。")
 
     if native_only():
         append_native_log(

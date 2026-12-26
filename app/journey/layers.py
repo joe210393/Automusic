@@ -12,7 +12,8 @@ from app.journey import store
 
 ROLE_MELODY = "melody"
 ROLE_RHYTHM = "rhythm"
-VALID_ROLES = {ROLE_MELODY, ROLE_RHYTHM}
+ROLE_ENVIRONMENT = "environment"
+VALID_ROLES = {ROLE_MELODY, ROLE_RHYTHM, ROLE_ENVIRONMENT}
 
 
 def sound_filename(slot: str, role: Optional[str]) -> str:
@@ -81,7 +82,10 @@ def analyze_sound_entry(journey_id: str, entry: dict) -> dict:
         entry["skip_reason"] = "找不到錄音檔"
         return entry
     try:
-        analysis = analyze_file(str(path), role)
+        analysis = analyze_file(str(path), ROLE_RHYTHM if role == ROLE_ENVIRONMENT else role)
+        if role == ROLE_ENVIRONMENT:
+            classified_env = classify_by_content(str(path))
+            analysis = {**analysis, **(classified_env.get("analysis") or {})}
     except Exception as e:
         entry["usable"] = False
         entry["status"] = "error"
@@ -200,6 +204,9 @@ def material_for_compose(meta: dict) -> Optional[Path]:
             order.append(s)
     for s in meta.get("sounds") or []:
         if isinstance(s, dict) and s.get("role") == ROLE_RHYTHM:
+            order.append(s)
+    for s in meta.get("sounds") or []:
+        if isinstance(s, dict) and s.get("role") == ROLE_ENVIRONMENT:
             order.append(s)
     for s in order:
         p = store.sounds_dir(jid) / s.get("filename", "")
@@ -331,7 +338,8 @@ def apply_layers_to_output(meta: dict, mixed_name: str, *, kind: str) -> dict:
     settings = mix_settings(meta)
     rhythm_s = pick_role_material(meta, ROLE_RHYTHM)
     melody_s = pick_role_material(meta, ROLE_MELODY)
-    materials = [m for m in (rhythm_s, melody_s) if m]
+    environment_s = pick_role_material(meta, ROLE_ENVIRONMENT)
+    materials = [m for m in (rhythm_s, melody_s, environment_s) if m]
 
     # 若混音功能開但沒有可用雙軌：有底檔就還原，避免略過後仍留舊混音
     if not materials:
@@ -374,7 +382,7 @@ def apply_layers_to_output(meta: dict, mixed_name: str, *, kind: str) -> dict:
         return meta
 
     packed = []
-    for entry in (melody_s, rhythm_s):
+    for entry in (melody_s, rhythm_s, environment_s):
         if not entry:
             continue
         analysis = entry.get("analysis") or {"usable": entry.get("usable")}
@@ -411,7 +419,7 @@ def apply_layers_to_output(meta: dict, mixed_name: str, *, kind: str) -> dict:
 
 
 def _current_mix_key(meta: dict, base_path: Path) -> Optional[str]:
-    materials = [m for m in (pick_role_material(meta, ROLE_RHYTHM), pick_role_material(meta, ROLE_MELODY)) if m]
+    materials = [m for m in (pick_role_material(meta, ROLE_RHYTHM), pick_role_material(meta, ROLE_MELODY), pick_role_material(meta, ROLE_ENVIRONMENT)) if m]
     if not materials or not base_path.exists():
         return None
     return mix_key(

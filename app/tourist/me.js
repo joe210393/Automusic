@@ -6,7 +6,7 @@
     route: "已選旅程",
     collecting: "錄音中",
     story: "已填關鍵字",
-    style: "選歌手",
+    style: "選擇音樂風格",
     composing: "作曲中",
     preview: "已有預覽",
     composed: "已作曲",
@@ -264,6 +264,7 @@
   async function openDetail(id) {
     currentId = id;
     showDetail();
+    $("meLyrics").replaceChildren();
     setStatus($("meDetailStatus"), "載入中…");
     try {
       const j = await api(`/api/journey/${id}/library`);
@@ -310,21 +311,16 @@
 
       const ly = j.lyrics;
       if (ly && (ly.verse || ly.chorus || ly.title)) {
-        $("meLyrics").innerHTML = `
-          <p class="me-lyric-title">《${esc(ly.title || j.title || "旅行之歌")}》</p>
-          ${[
-            ["主歌", ly.verse],
-            ["預副歌", ly.prechorus || ly.pre_chorus],
-            ["副歌", ly.chorus],
-            ["主歌二", ly.verse2],
-            ["橋段", ly.bridge],
-          ]
-            .filter(([, text]) => text)
-            .map(([label, text]) => `<p class="me-lyric-label">${label}</p><pre>${esc(text)}</pre>`)
-            .join("")}
-          ${(j.keywords || []).length ? `<p class="meta">關鍵字：${esc((j.keywords || []).join("、"))}</p>` : ""}
-        `;
+        window.TravelLyrics.render($("meLyrics"), ly, `《${ly.title || j.title || "旅行之歌"}》`);
+        $("meLyrics").classList.add("full-lyrics");
+        if ((j.keywords || []).length) {
+          const keywords = document.createElement("p");
+          keywords.className = "meta";
+          keywords.textContent = `關鍵字：${j.keywords.join("、")}`;
+          $("meLyrics").appendChild(keywords);
+        }
       } else {
+        $("meLyrics").classList.remove("full-lyrics");
         $("meLyrics").innerHTML = `<p class="me-empty">尚未產出歌詞${(j.keywords || []).length ? `（已有關鍵字：${esc(j.keywords.join("、"))}）` : ""}</p>`;
       }
 

@@ -36,7 +36,9 @@
 
     <ol class="step-rail" id="stepRail" aria-hidden="true">
       <li data-step="route"><span></span></li>
-      <li data-step="collect"><span></span></li>
+      <li data-step="rhythm"><span></span></li>
+      <li data-step="melody"><span></span></li>
+      <li data-step="environment"><span></span></li>
       <li data-step="story"><span></span></li>
       <li data-step="mood"><span></span></li>
       <li data-step="compose"><span></span></li>
@@ -158,14 +160,15 @@
         <div class="flow-veil" aria-hidden="true"></div>
         <div class="flow-body">
           <div class="panel">
-            <h2>收集旅行聲音</h2>
+            <p class="game-step" id="collectStep">第一關</p>
+            <h2 id="collectTitle">🥁 找到你的節奏</h2>
             <p class="lead" id="collectLead">找一個最能代表「今天」的聲音。</p>
             <div class="sound-box" id="soundBox"></div>
-            <div class="role-picks" id="rolePicks">
+            <div class="role-picks" id="rolePicks" hidden>
               <button type="button" class="secondary is-active" id="btnRoleMelody" data-role="melody">錄旋律</button>
               <button type="button" class="secondary" id="btnRoleRhythm" data-role="rhythm">錄節奏</button>
             </div>
-            <p class="status" id="collectSlotHint">點一個任務，再選錄旋律或錄節奏</p>
+            <p class="status" id="collectSlotHint"></p>
             <p class="hint" id="collectRoleHint">敲一小段有高低變化的聲音</p>
             <div class="rec-wrap">
               <button class="rec-orb" id="recBtn" type="button" aria-label="開始錄音">
@@ -183,14 +186,14 @@
               <button class="secondary" id="btnPlayLast" disabled>聽原音</button>
               <button class="secondary" id="btnPlayExtract" disabled>聽擷取結果</button>
               <button class="secondary" id="btnRedo" disabled>再錄一次</button>
-              <button class="secondary" id="btnSkipRole">略過這軌</button>
+              <button class="secondary" id="btnSkipRole">略過這一關</button>
               <button class="secondary" id="btnDeleteRole">刪除這軌</button>
               <button class="primary" id="btnKeep" disabled>就用這個</button>
             </div>
             <audio id="collectPreview" style="display:none;width:100%;margin-top:12px;" controls></audio>
             <div class="nav-row">
-              <button class="secondary" data-back="route">返回</button>
-              <button class="primary" id="btnCollectNext" disabled>下一步：留下故事</button>
+              <button class="secondary" id="btnCollectBack" type="button">返回</button>
+              <button class="primary" id="btnCollectNext" disabled>下一關：找到你的旋律</button>
             </div>
             <p class="status" id="collectStatus"></p>
           </div>
@@ -208,18 +211,28 @@
         <div class="flow-veil" aria-hidden="true"></div>
         <div class="flow-body">
           <div class="panel">
-            <h2>寫下這首歌的關鍵字</h2>
-            <p class="lead">關鍵字會直接進歌詞，可打 2–6 個，用空白或逗號分開。不想打也沒關係，AI 會依你走的路線和收集的聲音自動寫。</p>
+            <p class="game-step">第四關</p>
+            <h2>❤️ 這首歌想送給誰</h2>
+            <p class="lead">選一個你想把歌送給的人，再留下今天想記住的片刻。</p>
+            <div class="chips recipient-choices" id="recipientChoices" role="group" aria-label="這首歌想送給誰">
+              <button type="button" class="chip" data-recipient="自己" aria-pressed="false">自己</button>
+              <button type="button" class="chip" data-recipient="家人" aria-pressed="false">家人</button>
+              <button type="button" class="chip" data-recipient="朋友" aria-pressed="false">朋友</button>
+              <button type="button" class="chip" data-recipient="戀人" aria-pressed="false">戀人</button>
+              <button type="button" class="chip" data-recipient="其他" aria-pressed="false">其他人</button>
+            </div>
+            <label class="field" for="recipientInput">送給誰</label>
+            <input type="text" id="recipientInput" maxlength="40" placeholder="例如：媽媽、小美、一起旅行的朋友" autocomplete="off" />
             <label class="field" for="nickname">你的暱稱（可選）</label>
             <input type="text" id="nickname" maxlength="40" placeholder="例如：小美" autocomplete="nickname" />
             <label class="field" for="keywordsInput">歌詞關鍵字（可選）</label>
             <input type="text" id="keywordsInput" maxlength="80" placeholder="例如：冷泉、媽媽、第一次、夏天" autocomplete="off" />
-            <button class="secondary" id="btnStoryAuto" type="button">不填了，讓 AI 自動寫歌詞</button>
+            <button class="secondary" id="btnStoryAuto" type="button">不填關鍵字，繼續選音樂風格</button>
             <label class="field" for="memory">還想補一句嗎？（可選）</label>
             <textarea id="memory" maxlength="120" placeholder="例如：第一次帶媽媽來南方澳。"></textarea>
             <div class="nav-row">
               <button class="secondary" data-back="collect">返回</button>
-              <button class="primary" id="btnStoryNext">下一步：選感覺</button>
+              <button class="primary" id="btnStoryNext">下一關：選擇音樂風格</button>
             </div>
             <p class="status" id="storyStatus"></p>
           </div>
@@ -237,12 +250,13 @@
         <div class="flow-veil" aria-hidden="true"></div>
         <div class="flow-body">
           <div class="panel">
-            <h2>今天的旅行聽起來像什麼？</h2>
-            <p class="lead" id="moodLead">選一個感覺就好，不用懂音樂。</p>
+            <p class="game-step">第五關</p>
+            <h2>🎧 選擇你的音樂風格</h2>
+            <p class="lead" id="moodLead">選一種喜歡的音樂風格，AI 會為你寫下專屬歌詞。</p>
             <div class="grid two stagger" id="moodList"></div>
             <div class="nav-row">
               <button class="secondary" data-back="story" id="btnMoodBack">返回</button>
-              <button class="primary" id="btnMoodNext" disabled>開始創作</button>
+              <button class="primary" id="btnMoodNext" disabled>AI 創作歌詞</button>
             </div>
             <p class="status" id="moodStatus"></p>
           </div>
@@ -260,12 +274,36 @@
         <div class="flow-veil" aria-hidden="true"></div>
         <div class="flow-body">
           <div class="panel">
-            <h2>正在把你的旅程寫成歌…</h2>
-            <p class="lead">請稍候，我們正在整理聲音、旋律與故事。</p>
+            <p class="game-step">第六步</p>
+            <div id="composeIntro">
+              <h2 id="composeHeading">📝 AI 正在為你寫歌詞…</h2>
+              <p class="lead" id="composeLead">你收集的聲音、想送給的人，還有今天的回憶，正在變成一首歌。</p>
+            </div>
             <ul class="progress-list" id="composeProgress"></ul>
             <div id="composeResult" style="display:none;">
-              <p class="station-name">你的旅行歌曲誕生了</p>
-              <h2 id="songTitle" class="song-title"></h2>
+              <header class="lyrics-dedication">
+                <p class="station-name" id="lyricsDedication">AI 為你寫下的歌</p>
+                <h2 id="songTitle" class="song-title"></h2>
+                <p class="lyrics-personal" id="lyricsPersonal"></p>
+              </header>
+              <div id="composeLyrics" class="full-lyrics" aria-label="完整歌詞"></div>
+              <div class="preview-bed" id="previewBed" hidden>
+                <p class="preview-label">真實樂器伴奏試聽</p>
+                <p class="hint preview-hint">這段是 SoundFont 真樂器編曲預覽；下一步的 AI 唱歌會是完整演唱版，聽感會不同。</p>
+                <audio id="previewAudio" controls></audio>
+              </div>
+              <div class="actions lyrics-actions">
+                <button class="secondary" id="btnRemakePreview" type="button" hidden>換伴奏</button>
+                <button class="secondary" id="btnRegenLyrics" type="button">換一份歌詞</button>
+                <button class="primary" id="btnToVoice" type="button">就用這份歌詞</button>
+              </div>
+            </div>
+            <p class="status" id="composeStatus" role="status" aria-live="polite"></p>
+            <div class="actions" id="composeRetryActions" hidden>
+              <button class="primary" id="btnRetryLyrics" type="button">重試創作歌詞</button>
+            </div>
+            <details class="sound-details" id="composeSoundDetails" hidden>
+              <summary>看看你收集的聲音如何融入歌曲</summary>
               <div class="sound-trace" id="soundTrace" aria-label="你的聲音變成了什麼">
                 <p class="sound-trace-title" id="soundTraceTitle">你收集的聲音，這樣變成歌</p>
                 <p class="sound-trace-summary" id="soundTraceSummary"></p>
@@ -287,23 +325,10 @@
                 </ul>
                 <p class="edu-note" id="eduNote"></p>
               </div>
-              <div class="lyrics-block"><h3>主歌</h3><div id="verseText"></div></div>
-              <div class="lyrics-block" id="prechorusBlock" hidden><h3>預副歌</h3><div id="prechorusText"></div></div>
-              <div class="lyrics-block"><h3>副歌</h3><div id="chorusText"></div></div>
-              <div class="lyrics-block" id="verse2Block" hidden><h3>主歌二</h3><div id="verse2Text"></div></div>
-              <div class="lyrics-block" id="bridgeBlock" hidden><h3>橋段</h3><div id="bridgeText"></div></div>
-              <div class="preview-bed" id="previewBed" hidden>
-                <p class="preview-label">真實樂器伴奏試聽</p>
-                <p class="hint preview-hint">這段是 SoundFont 真樂器編曲預覽；下一步的 AI 唱歌會是完整演唱版，聽感會不同。</p>
-                <audio id="previewAudio" controls></audio>
-              </div>
-              <div class="actions">
-                <button class="secondary" id="btnRemakePreview" type="button" hidden>換伴奏</button>
-                <button class="secondary" id="btnRegenLyrics" type="button">換一份歌詞</button>
-                <button class="primary" id="btnToVoice" type="button">用這份歌詞做成歌</button>
-              </div>
+            </details>
+            <div class="nav-row">
+              <button class="secondary" data-back="mood" id="btnComposeBack" type="button">返回選擇音樂風格</button>
             </div>
-            <p class="status" id="composeStatus"></p>
           </div>
         </div>
       </div>
@@ -319,7 +344,9 @@
         <div class="flow-veil" aria-hidden="true"></div>
         <div class="flow-body">
           <div class="panel">
-            <h2>選一個 AI 歌手</h2>
+            <p class="game-step" id="voiceStep">第七步</p>
+            <h2 id="voiceHeading">🎤 選擇歌手</h2>
+            <p class="confirmed-song" id="confirmedSong"></p>
             <p class="lead">多數人覺得「明亮清透」比較好聽——人聲清楚、靠前，整首歌也更像製作過的成品。沉穩系也很好聽，看你想要哪種旅行情緒。</p>
             <div class="gender-row" id="genderRow" role="group" aria-label="選擇聲線群組">
               <button type="button" class="choice gender-choice selected" data-gender="female">明亮系</button>
@@ -348,7 +375,7 @@
             <p class="queue-hint" id="queueHint" hidden></p>
             <div class="nav-row">
               <button class="secondary" data-back="compose" id="btnVoiceBack">返回</button>
-              <button class="primary" id="btnFinalize" disabled>製作 AI 唱歌版</button>
+              <button class="primary" id="btnFinalize" disabled>確認歌手，生成完整歌曲</button>
             </div>
             <p class="status" id="voiceStatus"></p>
           </div>
@@ -369,6 +396,8 @@
             <p class="station-name">我的旅行歌曲</p>
             <h2 id="finalTitle">《旅行之歌》</h2>
             <p class="meta-line" id="finalMeta"></p>
+            <details class="sound-details" id="resultSoundDetails" hidden>
+              <summary>看看你收集的聲音如何融入歌曲</summary>
             <div class="sound-trace" id="resultSoundTrace" aria-label="你的聲音變成了什麼" hidden>
               <p class="sound-trace-title" id="resultSoundTraceTitle">你收集的聲音，這樣變成歌</p>
               <p class="sound-trace-summary" id="resultSoundTraceSummary"></p>
@@ -379,6 +408,8 @@
               <p class="sound-trace-sub">寫進最後的歌</p>
               <ul class="sound-trace-into" id="resultSoundTraceInto"></ul>
             </div>
+
+            </details>
 
             <div class="version-block">
               <h3 class="version-label">AI 唱歌版</h3>
@@ -402,6 +433,8 @@
                 <a class="btn btn-primary" id="btnDownloadVoice" href="#" download>下載我的聲音版</a>
               </div>
             </div>
+
+            <section class="full-lyrics" id="resultLyrics" aria-label="完整歌詞"></section>
 
             <div class="voiceprint-upgrade" id="voiceprintUpgrade">
               <h3>想用自己的聲音再唱一版？</h3>
@@ -472,6 +505,7 @@
       </nav>
     </footer>
   </div>
+  <script src="/trip/lyrics.js"></script>
   <script src="/trip/save-audio.js"></script>
   <script src="/trip/app.js"></script>
 </body>

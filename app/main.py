@@ -26,6 +26,11 @@ app.include_router(journey_router)
 app.include_router(admin_router)
 
 
+from app.journey.game_flow import GameFlowMiddleware
+
+app.add_middleware(GameFlowMiddleware)
+
+
 @app.middleware("http")
 async def protect_legacy_generation(request: Request, call_next):
     from fastapi.responses import JSONResponse

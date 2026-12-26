@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app.content.loader import list_destinations, load_destination, resolve_engine_style, split_keywords
+from app.journey import game_flow
 from app.journey import music_queue
 from app.journey import store
 from app.journey import service
@@ -108,6 +109,7 @@ def _spawn_finalize(journey_id: str, kind: str, account_id: Optional[str], worke
 
 class StoryBody(BaseModel):
     nickname: str = ""
+    recipient: Optional[str] = None
     keywords: List[str] = Field(default_factory=list)
     """使用者提供的作詞關鍵字（非系統預設）。"""
     companions: str = ""
@@ -131,6 +133,11 @@ class ConsentBody(BaseModel):
 
 class CreateBody(BaseModel):
     destination: str = "suao"
+    game_flow: bool = False
+
+
+class ConfirmLyricsBody(BaseModel):
+    lyrics: dict
 
 
 class AccountEmailBody(BaseModel):
@@ -262,6 +269,9 @@ def create_journey(
     if not acc:
         raise HTTPException(status_code=401, detail=LOGIN_REQUIRED)
     meta = store.create_journey(destination=payload.destination, account_id=acc["id"])
+    if payload.game_flow:
+        meta["game_flow"] = True
+        store.save_meta(meta["id"], meta)
     return meta
 
 
@@ -627,6 +637,9 @@ def save_story(journey_id: str, body: StoryBody):
     # 也接受把關鍵字打成一個字串欄位的舊客戶端
     if not keywords and body.place:
         keywords = split_keywords(body.place)[:6]
+    previous_story = {k: meta.get(k) for k in ("keywords", "companions", "feeling", "memory", "place", "recipient", "route_id")}
+    if meta.get("game_flow") or body.recipient is not None:
+        meta["recipient"] = (body.recipient or "").strip()[:40]
     meta["nickname"] = (body.nickname or "")[:40]
     meta["keywords"] = keywords[:6]
     meta["companions"] = (body.companions or "")[:40]
@@ -635,8 +648,11 @@ def save_story(journey_id: str, body: StoryBody):
     meta["place"] = (body.place or "")[:40]
     if body.route_id:
         meta["route_id"] = body.route_id
+    if meta.get("game_flow"):
+        if any((previous_story.get(k) or "") != (meta.get(k) or "") for k in previous_story):
+            game_flow.invalidate(meta, stale=True)
     # 沒填關鍵字時先不取歌名，等 AI 寫完詞再用歌詞的歌名
-    if keywords and not str(meta.get("title") or "").strip():
+    elif keywords and not str(meta.get("title") or "").strip():
         nick = meta["nickname"] or "旅人"
         meta["title"] = f"{nick}的{keywords[0]}"[:40]
     meta["status"] = "story"
@@ -653,6 +669,8 @@ def save_mood(journey_id: str, body: MoodBody):
     moods = {m["id"]: m for m in dest.get("moodStyles", [])}
     if body.mood_id not in moods:
         raise HTTPException(status_code=400, detail="請選擇一種感覺")
+    if meta.get("game_flow") and meta.get("mood_id") != body.mood_id:
+        game_flow.invalidate(meta, stale=True)
     meta["mood_id"] = body.mood_id
     meta["engine_style"] = resolve_engine_style(dest, body.mood_id)
     meta["status"] = "style"
@@ -662,7 +680,18 @@ def save_mood(journey_id: str, body: MoodBody):
 
 @router.post("/api/journey/{journey_id}/compose")
 def compose_journey(journey_id: str):
-    _meta_or_404(journey_id)
+    current = _meta_or_404(journey_id)
+    if current.get("game_flow"):
+        if not current.get("sounds"):
+            raise HTTPException(400, "請先收集至少一段旅行聲音")
+        if not current.get("recipient"):
+            raise HTTPException(400, "請選擇這首歌想送給誰")
+        if not current.get("mood_id"):
+            raise HTTPException(400, "請先選擇音樂風格")
+        current["status"] = "composing"
+        current["error"] = None
+        game_flow.invalidate(current)
+        store.save_meta(journey_id, current)
     try:
         meta = service.run_compose(journey_id)
         return {
@@ -726,10 +755,24 @@ def regenerate_lyrics(journey_id: str):
         "memory": meta.get("memory") or "",
     }
     keywords = story_to_keywords(story, dest) or auto_keywords(meta, dest)
-    lyrics = _generate_lyrics(keywords, meta.get("engine_style") or "pop")
+    if meta.get("game_flow"):
+        try:
+            lyrics = game_flow.lyrics_for_journey(meta, keywords, meta.get("engine_style") or "pop")
+        except Exception as e:
+            raise HTTPException(503, _friendly(e)) from e
+        if not game_flow.complete(lyrics) or lyrics.get("source") != "lm_studio":
+            raise HTTPException(503, "本機 LM Studio 未能完成完整歌詞，請重試。")
+    else:
+        lyrics = _generate_lyrics(keywords, meta.get("engine_style") or "pop")
     llm_usage = lyrics.pop("llm_usage", None)
     meta["lyrics"] = lyrics
-    if lyrics.get("title") and not str(meta.get("title") or "").strip():
+    if meta.get("game_flow"):
+        game_flow.invalidate(meta)
+        meta["lyrics_stale"] = False
+        meta["title"] = str(lyrics["title"]).strip()[:40]
+        meta["status"] = "preview"
+        meta["error"] = None
+    elif lyrics.get("title") and not str(meta.get("title") or "").strip():
         meta["title"] = str(lyrics["title"]).strip()[:40]
     if llm_usage:
         try:
@@ -747,6 +790,21 @@ def regenerate_lyrics(journey_id: str):
             print(f"[journey] llm metering skip: {e}")
     store.save_meta(journey_id, meta)
     return {"ok": True, "lyrics": lyrics}
+
+
+@router.post("/api/journey/{journey_id}/lyrics/confirm")
+def confirm_lyrics(
+    journey_id: str,
+    body: ConfirmLyricsBody,
+    x_account_token: Optional[str] = Header(None),
+):
+    meta = _meta_or_404(journey_id)
+    _require_journey_owner(meta, x_account_token)
+    if meta.get("status") == "composing":
+        raise HTTPException(409, "歌詞仍在創作中，請稍候。")
+    meta = game_flow.confirm(meta, body.lyrics)
+    store.save_meta(journey_id, meta)
+    return {"ok": True, "meta": meta}
 
 
 @router.post("/api/journey/{journey_id}/voice-lines")
@@ -832,6 +890,8 @@ def set_singer(journey_id: str, body: SingerBody):
     from app.voice.singer_templates import get_template, is_valid_singer_id
 
     meta = _meta_or_404(journey_id)
+    if meta.get("game_flow") and not game_flow.confirmed(meta):
+        raise HTTPException(409, "請先閱讀並確認歌詞，再選擇歌手。")
     if not is_valid_singer_id(body.singer_id):
         raise HTTPException(status_code=400, detail="請選擇有效的 AI 歌手")
     tpl = get_template(body.singer_id)
@@ -899,6 +959,14 @@ def finalize_journey(
             status_code=402,
             detail="本月成品次數已用完，升級後可繼續完成歌曲",
         )
+
+    if meta.get("game_flow"):
+        if not game_flow.confirmed(meta):
+            raise HTTPException(409, "請先閱讀並確認歌詞，再選擇歌手。")
+        from app.voice.singer_templates import is_valid_singer_id
+
+        if not is_valid_singer_id(meta.get("ai_singer_id")):
+            raise HTTPException(409, "請先選擇 AI 歌手")
 
     if music_queue.contains(journey_id):
         return {
@@ -1158,7 +1226,7 @@ def share_payload(slug: str):
         raise HTTPException(status_code=404, detail="找不到這首歌")
     dest = load_destination(meta.get("destination") or "suao") or {}
     brand = dest.get("brand", {})
-    lyrics = meta.get("lyrics") or {}
+    lyrics = game_flow.display_lyrics(meta)
     has_voice = bool(meta.get("final_voice_file"))
     return {
         "slug": slug,
@@ -1173,6 +1241,12 @@ def share_payload(slug: str):
         "created": meta.get("created"),
         "verse": lyrics.get("verse"),
         "chorus": lyrics.get("chorus"),
+        "recipient": meta.get("recipient") or "",
+        "lyrics": {
+            k: lyrics[k]
+            for k in ("title", "verse", "prechorus", "pre_chorus", "chorus", "verse2", "bridge", "outro")
+            if k in lyrics
+        },
         "audio_url": f"/api/share/{slug}/audio",
         "audio_voice_url": f"/api/share/{slug}/audio-voice" if has_voice else None,
         "has_voice_final": has_voice,
