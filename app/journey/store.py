@@ -319,6 +319,8 @@ def account_journey_detail(meta: Dict[str, Any]) -> Dict[str, Any]:
     jid = meta.get("id")
     card = account_journey_card(meta)
     lyrics = meta.get("lyrics") if isinstance(meta.get("lyrics"), dict) else None
+    if meta.get("final_file") and isinstance(meta.get("confirmed_lyrics"), dict):
+        lyrics = meta["confirmed_lyrics"]
     sounds = []
     for s in meta.get("sounds") or []:
         if not isinstance(s, dict) or not s.get("filename"):

@@ -31,6 +31,8 @@ def primary_sound_path(meta: dict) -> Optional[Path]:
     preferred = material_for_compose(meta)
     if preferred:
         return preferred
+    if meta.get("simple_flow"):
+        return None
     sounds = meta.get("sounds") or []
     if not sounds:
         return None
@@ -199,12 +201,17 @@ def run_compose(journey_id: str) -> dict:
         "feeling": meta.get("feeling") or "",
         "memory": meta.get("memory") or "",
     }
-    keywords = story_to_keywords(story, dest) or auto_keywords(meta, dest)
+    from app.journey import game_flow
 
-    lyrics = _generate_lyrics(keywords, engine_style)
+    keywords = game_flow.lyric_keywords(meta, story, dest)
+    lyrics = game_flow.lyrics_for_journey(meta, keywords, engine_style)
     llm_usage = lyrics.pop("llm_usage", None)
     meta["lyrics"] = lyrics
-    if lyrics.get("title") and not str(meta.get("title") or "").strip():
+    if meta.get("game_flow"):
+        game_flow.invalidate(meta)
+        meta["lyrics_stale"] = False
+        meta["title"] = str(lyrics.get("title") or "").strip()[:40]
+    elif lyrics.get("title") and not str(meta.get("title") or "").strip():
         meta["title"] = str(lyrics["title"]).strip()[:40]
     if llm_usage:
         try:
@@ -471,6 +478,9 @@ def run_finalize_ai(journey_id: str) -> dict:
     meta = store.load_meta(journey_id)
     if not meta.get("notes") or not meta.get("lyrics"):
         raise RuntimeError("請先完成創作")
+    from app.journey import game_flow
+
+    game_flow.require_confirmed(meta)
     if not is_valid_singer_id(meta.get("ai_singer_id")):
         raise RuntimeError("請先選擇 AI 歌手")
 
@@ -514,6 +524,7 @@ def run_finalize_ai(journey_id: str) -> dict:
             raise e
         raise RuntimeError("AI 唱歌製作失敗，請稍後再試") from e
 
+    game_flow.require_confirmed(meta)
     # 剛轉出的候選是乾淨底檔，先備份再混；同時改讀最新收音，避免舊工作覆寫重錄
     ensure_clean_base(out_dir, candidate["file"])
     merge_live_layer_state(meta)
@@ -663,7 +674,7 @@ def _route_label(dest: dict, route_id: Optional[str]) -> str:
     return ""
 
 
-def _generate_lyrics(keywords: List[str], style: str) -> dict:
+def _generate_lyrics(keywords: List[str], style: str, *, recipient: str = "", memory: str = "", strict: bool = False, personal: Optional[dict] = None) -> dict:
     """複用 LM／模板作詞邏輯（與 /generate-lyrics-ai 相同策略）。"""
     from app.bridge.common import BridgeError, client_enabled
 
@@ -679,6 +690,30 @@ def _generate_lyrics(keywords: List[str], style: str) -> dict:
         "歌詞要像遊客會帶走的紀念，溫暖、有畫面，不要科技詞彙。\n\n"
         + system_prompt
     )
+
+    if personal is not None:
+        system_prompt = system_prompt.replace(
+            "你正在為一趟真實的蘇澳／台灣海岸旅行寫專屬歌曲。\n"
+            "歌詞要像遊客會帶走的紀念，溫暖、有畫面，不要科技詞彙。",
+            "你正在為一位遊客寫專屬歌曲。\n"
+            "歌詞要像遊客會帶走的紀念，溫暖、有畫面，不要科技詞彙。",
+        ).replace("擅長把旅行關鍵字寫成", "擅長把個人關鍵字寫成")
+        system_prompt += (
+            "\n請以遊客提供的對象、心情、想說的話和關鍵字為主題。"
+            "除非遊客自己提到，否則不要加入特定地名、景點或旅行路線。"
+        )
+        if personal.get("nickname"):
+            user_prompt += f"\n創作這首歌的人：{personal['nickname']}"
+        if personal.get("feelings"):
+            user_prompt += f"\n今天的心情：{'、'.join(personal['feelings'])}"
+
+    if recipient:
+        user_prompt += f"\n這首歌想送給：{recipient}。請把這份心意自然寫進歌詞。"
+    if memory:
+        if personal is not None:
+            user_prompt += f"\n遊客想說的話：{memory}"
+        else:
+            user_prompt += f"\n旅人留下的回憶：{memory}"
 
     from app.ops.native_log import append_native_log, native_only
 
@@ -787,6 +822,9 @@ def _generate_lyrics(keywords: List[str], style: str) -> dict:
                 break
         if partial is not None:
             break
+
+    if strict and not native_only():
+        raise RuntimeError("本機 LM Studio 未能完成完整歌詞，請重試。")
 
     if native_only():
         append_native_log(

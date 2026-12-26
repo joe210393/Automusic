@@ -26,6 +26,11 @@ app.include_router(journey_router)
 app.include_router(admin_router)
 
 
+from app.journey.game_flow import GameFlowMiddleware
+
+app.add_middleware(GameFlowMiddleware)
+
+
 @app.middleware("http")
 async def protect_legacy_generation(request: Request, call_next):
     from fastapi.responses import JSONResponse
@@ -61,6 +66,64 @@ if frontend_dir.exists():
 
 # 遊客體驗站靜態資源
 tourist_dir = Path(__file__).parent / "tourist"
+
+
+@app.api_route("/api/intro-video", methods=["GET", "HEAD"], include_in_schema=False)
+async def serve_intro_video(request: Request):
+    from fastapi.responses import StreamingResponse
+
+    videos = sorted((tourist_dir / "media").glob("intro-*.mp4"))
+    if not videos:
+        raise HTTPException(404, "找不到開場動畫")
+    path = videos[0]
+    size = path.stat().st_size
+    etag = '"' + path.stem + '"'
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "ETag": etag,
+    }
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    start, end = 0, size - 1
+    status = 200
+    range_header = request.headers.get("range")
+    if range_header and request.headers.get("if-range", etag) == etag:
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if match and (match.group(1) or match.group(2)):
+            first, last = match.groups()
+            if first:
+                start = int(first)
+                end = min(int(last), size - 1) if last else size - 1
+            else:
+                suffix = int(last)
+                start = max(0, size - suffix)
+                if suffix == 0:
+                    start = size
+            if start >= size or start > end:
+                return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+            status = 206
+            headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    length = end - start + 1
+    headers["Content-Length"] = str(length)
+    if request.method == "HEAD":
+        return Response(status_code=status, media_type="video/mp4", headers=headers)
+
+    def chunks():
+        with path.open("rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(256 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return StreamingResponse(chunks(), status_code=status, media_type="video/mp4", headers=headers)
+
+
+
 if tourist_dir.exists():
     app.mount("/trip", StaticFiles(directory=str(tourist_dir)), name="tourist_assets")
 

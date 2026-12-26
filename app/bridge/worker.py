@@ -225,12 +225,23 @@ def _run(key: str) -> None:
                 raise BridgeError("找不到目的地內容包")
             story = {k: meta.get(k) or ([] if k == "keywords" else "") for k in
                      ("keywords", "place", "companions", "feeling", "memory")}
-            keywords = loader.story_to_keywords(story, dest) or loader.auto_keywords(meta, dest)
-            lyrics = service._generate_lyrics(keywords, meta.get("engine_style") or "pop")
+            from app.journey import game_flow
+
+            keywords = game_flow.lyric_keywords(meta, story, dest)
+
+            lyrics = game_flow.lyrics_for_journey(meta, keywords, meta.get("engine_style") or "pop")
             usage = lyrics.pop("llm_usage", None)
             meta["lyrics"] = lyrics
             _check_lyrics(meta)
-            if lyrics.get("title") and not str(meta.get("title") or "").strip():
+            if meta.get("game_flow"):
+                if not game_flow.complete(lyrics):
+                    raise BridgeError("本機 LM Studio 未完成完整歌詞，請重新作詞。")
+                game_flow.invalidate(meta)
+                meta["lyrics_stale"] = False
+                meta["title"] = str(lyrics["title"]).strip()[:40]
+                meta["status"] = "preview"
+                meta["error"] = None
+            elif lyrics.get("title") and not str(meta.get("title") or "").strip():
                 meta["title"] = str(lyrics["title"]).strip()[:40]
             if usage:
                 from app.ops import metering
@@ -240,9 +251,13 @@ def _run(key: str) -> None:
             store.save_meta(jid, meta)
         elif operation == "finalize":
             _check_lyrics(meta)
+            from app.journey import game_flow
+
+            game_flow.require_confirmed(meta)
             meta.pop("layer_mix_error", None)
             store.save_meta(jid, meta)
             meta = service.run_finalize_ai(jid)
+            game_flow.require_confirmed(store.load_meta(jid))
             a = meta.get("ace_params") or {}
             expected = {
                 "model": "acestep-v15-xl-turbo",

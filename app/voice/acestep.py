@@ -543,6 +543,7 @@ def _generate_via_local_api(
                 "audio_duration", "batch_size", "audio_format",
             )},
             "lm_model": lm_status.get("loaded_lm_model"),
+            "lyrics_sha256": __import__("hashlib").sha256(lyric_text.encode("utf-8")).hexdigest(),
         })
     if r.status_code >= 400:
         raise RuntimeError(f"ACE-Step release_task HTTP {r.status_code}: {r.text[:300]}")
