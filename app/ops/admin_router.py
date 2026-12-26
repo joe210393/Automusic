@@ -19,7 +19,12 @@ router = APIRouter(tags=["admin"])
 
 
 def _expected_token() -> str:
-    return (os.getenv("ADMIN_TOKEN") or "").strip()
+    token = (os.getenv("ADMIN_TOKEN") or "").strip()
+    from app.bridge.common import client_enabled
+
+    if client_enabled() and token == "automusic-dev-admin":
+        return ""
+    return token
 
 
 def _require_admin(

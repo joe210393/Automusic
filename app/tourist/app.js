@@ -60,7 +60,16 @@
       });
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
+    if (["hub", "station", "route", "collect", "story", "mood"].includes(name)) {
+      const now = Date.now();
+      if (now - lastVisitorPrewarm > 180000) {
+        lastVisitorPrewarm = now;
+        fetch("/api/journey-prewarm", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+          .catch(() => {});
+      }
+    }
   }
+  let lastVisitorPrewarm = 0;
 
   function iconSvg(kind) {
     const icons = {
@@ -312,8 +321,9 @@
       const rhythm = sounds.find((s) => s.slot === slot && s.role === "rhythm");
       const legacy = sounds.find((s) => s.slot === slot && !s.role);
       const bits = [];
-      if (melody) bits.push(melody.usable === false ? "旋律未採用" : "旋律 ✓");
-      if (rhythm) bits.push(rhythm.usable === false ? "節奏未採用" : "節奏 ✓");
+      const layerState = journey.layers || {};
+      if (melody) bits.push(`旋律${layerState.melody || (melody.usable === false ? "未採用" : "可用")}`);
+      if (rhythm) bits.push(`節奏${layerState.rhythm || (rhythm.usable === false ? "未採用" : "可用")}`);
       if (legacy) bits.push("舊版聲音 ✓");
       if (melody || rhythm || legacy) {
         row.classList.add("done");
@@ -1478,8 +1488,9 @@
     }
     try {
       const q = await api("/api/music-queue");
-      const ahead = (q.running || 0) + (q.waiting || 0);
-      const mins = Math.max(1, Math.round((q.eta_new_sec || 0) / 60));
+      const ahead = q.shared_total != null ? q.shared_total : (q.running || 0) + (q.waiting || 0);
+      const eta = q.shared_eta_new_sec != null ? q.shared_eta_new_sec : (q.eta_new_sec || 0);
+      const mins = Math.max(1, Math.round(eta / 60));
       hint.textContent = ahead > 0
         ? `目前有 ${ahead} 首歌在製作或排隊，現在按下大約 ${mins} 分鐘後完成。`
         : `現在不用排隊，按下大約 ${mins} 分鐘後完成。`;
@@ -1679,11 +1690,13 @@
       while (!stopPoll) {
         try {
           const meta = await api(`/api/journey/${journey.id}`);
+          if (stopPoll) break;
           if (meta.status === "finalizing") {
             applyQueue(meta.queue);
             applyServerProgress(meta.finalize_progress || {});
           }
         } catch (_) { /* ignore */ }
+        if (stopPoll) break;
 
         // 伺服器步驟停住時緩慢往下一步逼近，避免進度像卡住
         const stalledMs = Date.now() - lastServerAt;
@@ -1706,10 +1719,25 @@
       // 非同步 finalize：accepted 後改輪詢旅程狀態，避免長連線 Bad Gateway
       let data = started;
       if (started && started.accepted && started.status === "finalizing") {
-        const deadline = Date.now() + 30 * 60 * 1000;
+        const deadline = Date.now() + 120 * 60 * 1000;
+        const pollId = journey.id;
+        let transientErrors = 0;
         while (Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 800));
-          const meta = await api(`/api/journey/${journey.id}`);
+          let meta;
+          try {
+            meta = await api(`/api/journey/${pollId}`);
+            transientErrors = 0;
+          } catch (e) {
+            const msg = String(e && e.message ? e.message : e);
+            transientErrors += 1;
+            if (transientErrors <= 20 && /failed to fetch|load failed|network|bad gateway|502|503|504|gateway|timeout/i.test(msg)) {
+              setStatus(statusEl, "網路暫時中斷，歌曲仍在背景製作，正在重新連線…");
+              await new Promise((r) => setTimeout(r, 2000));
+              continue;
+            }
+            throw e;
+          }
           if (meta.status === "finalizing") {
             applyQueue(meta.queue);
             applyServerProgress(meta.finalize_progress || {});
@@ -1767,7 +1795,6 @@
       setStatus(statusEl, friendly, true);
     } finally {
       stopPoll = true;
-      try { await poll; } catch (_) { /* ignore */ }
       applyQueue(null);
       setFinalizeBusy(false, { panelId, enableBtn });
     }
@@ -1913,6 +1940,64 @@
     btn.addEventListener("click", () => show(btn.dataset.back));
   });
 
+  // Only the authenticated, isolated review page opts in via its HTML.
+  if (document.documentElement.dataset.reviewImport === "1") {
+    const picker = document.createElement("input");
+    picker.type = "file";
+    picker.accept = ".wav,.mp3,audio/wav,audio/mpeg";
+    picker.setAttribute("aria-label", "驗收匯入錄音 WAV 或 MP3");
+    $("recBtn").insertAdjacentElement("afterend", picker);
+    let pending = null;
+    function targetKey() {
+      return JSON.stringify([journey?.id, activeSlot, activeRole]);
+    }
+    picker.addEventListener("change", async () => {
+      const file = picker.files[0];
+      picker.value = "";
+      if (!file) return;
+      const key = targetKey();
+      const status = $("collectStatus");
+      if (recording || recStream || !activeSlot || !journey?.id) {
+        setStatus(status, "請先停止錄音並選好任務", true);
+        return;
+      }
+      if (!/\.(wav|mp3)$/i.test(file.name) || !file.size || file.size > 12 * 1024 * 1024) {
+        setStatus(status, "請選擇 12 MB 以內的 WAV 或 MP3", true);
+        return;
+      }
+      picker.disabled = true;
+      let context;
+      try {
+        context = new (window.AudioContext || window.webkitAudioContext)();
+        const decoded = await context.decodeAudioData(await file.arrayBuffer());
+        if (!(decoded.duration > 0 && decoded.duration <= 30)) throw Error("錄音限 30 秒內");
+        if (key !== targetKey() || recording || recStream) throw Error("任務已變更，請重新選檔");
+        stopCollectPlayback();
+        lastBlob = /\.wav$/i.test(file.name)
+          ? file.slice(0, file.size, "audio/wav")
+          : floatToWavBlob(decoded.numberOfChannels > 1 ? averageChannels(decoded) : decoded.getChannelData(0), decoded.sampleRate);
+        pending = { key, blob: lastBlob };
+        const preview = $("collectPreview");
+        if (preview.src.startsWith("blob:")) URL.revokeObjectURL(preview.src);
+        preview.src = URL.createObjectURL(lastBlob);
+        preview.style.display = "block";
+        for (const id of ["btnPlayLast", "btnRedo", "btnKeep"]) $(id).disabled = false;
+        setStatus(status, "已匯入 " + file.name + "，請試聽後按「就用這個」");
+      } catch (err) {
+        setStatus(status, err.message || "無法解碼錄音", true);
+      } finally {
+        picker.disabled = false;
+        if (context) await context.close().catch(() => {});
+      }
+    });
+    $("btnKeep").addEventListener("click", event => {
+      if (pending && pending.blob === lastBlob && pending.key !== targetKey()) {
+        event.stopImmediatePropagation();
+        setStatus($("collectStatus"), "任務或角色已變更，請重新選檔", true);
+      }
+    }, true);
+  }
+
   $("recBtn").addEventListener("click", () => {
     startRecording().catch((e) => setStatus($("collectStatus"), e.message || "錄音失敗", true));
   });
@@ -1945,12 +2030,12 @@
   });
   $("btnSkipRole")?.addEventListener("click", async () => {
     if (!journey?.id || !activeSlot) {
-      setStatus($("collectStatus"), activeRole === "rhythm" ? "已略過節奏，可改錄旋律或下一步" : "已略過旋律，可改錄節奏或下一步");
+      setStatus($("collectStatus"), "至少收集一段聲音才能下一步", true);
       return;
     }
     const current = findSound(activeSlot, activeRole);
     if (!current) {
-      setStatus($("collectStatus"), activeRole === "rhythm" ? "已略過節奏，可改錄旋律或下一步" : "已略過旋律，可改錄節奏或下一步");
+      setStatus($("collectStatus"), "至少收集一段聲音才能下一步", true);
       return;
     }
     try {

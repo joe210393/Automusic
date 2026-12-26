@@ -33,6 +33,53 @@ router = APIRouter(tags=["journey"])
 
 SAFE_SLOT = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
+
+def _assert_sound_upload(filename: str, content: bytes) -> None:
+    """檢查收音上傳的格式與時長。授權已由旅程擁有者檢查處理。"""
+    import subprocess
+    import tempfile
+
+    name = (filename or "").lower()
+    suffix = Path(name).suffix
+    wav = content[:4] == b"RIFF" and content[8:12] == b"WAVE"
+    mp3 = content[:3] == b"ID3" or (len(content) > 2 and content[0] == 0xFF and (content[1] & 0xE0) == 0xE0)
+    if suffix not in (".wav", ".mp3") and not (wav or mp3):
+        raise HTTPException(status_code=400, detail="只接受 WAV 或 MP3")
+    if suffix == ".wav" and not wav:
+        raise HTTPException(status_code=400, detail="這個 WAV 無法讀取")
+    if suffix == ".mp3" and not mp3:
+        raise HTTPException(status_code=400, detail="這個 MP3 無法讀取")
+    probe_suffix = ".mp3" if (suffix == ".mp3" or (mp3 and not wav)) else ".wav"
+    tmp = tempfile.NamedTemporaryFile(suffix=probe_suffix, delete=False)
+    try:
+        tmp.write(content)
+        tmp.close()
+        probed = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                tmp.name,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        duration = float((probed.stdout or "0").strip() or 0)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="無法讀取這個音檔的時長")
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    if duration <= 0 or duration > 30:
+        raise HTTPException(status_code=400, detail="錄音限 30 秒內")
+
 # 避免同一旅程重複開工；Zeabur 閘道對長連線常 60s 左右 502，故 finalize 改非同步
 _finalize_lock = threading.Lock()
 _finalize_inflight: set[str] = set()
@@ -142,6 +189,10 @@ def _require_journey_owner(meta: dict, token: Optional[str]):
 
 
 def _friendly(err: Exception) -> str:
+    from app.bridge.common import BridgeError
+
+    if isinstance(err, BridgeError):
+        return str(err)
     msg = str(err) or "製作暫時無法完成"
     low = msg.lower()
     if any(
@@ -418,8 +469,9 @@ async def upload_sound(
     content = await file.read()
     if len(content) < 2000:
         raise HTTPException(status_code=400, detail="錄音太短，請再試一次")
-    if len(content) > 25 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="檔案太大")
+    if len(content) > 12 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="檔案太大，請小於 12MB")
+    _assert_sound_upload(file.filename or "", content)
 
     filename = sound_filename(slot, role_val)
     sounds_dir = store.sounds_dir(journey_id)
@@ -436,7 +488,11 @@ async def upload_sound(
         "source": "tourist-upload",
     }
     if role_val:
-        analyzed = analyze_sound_entry(journey_id, {**entry, "filename": tmp_path.name})
+        from fastapi.concurrency import run_in_threadpool
+
+        analyzed = await run_in_threadpool(
+            analyze_sound_entry, journey_id, {**entry, "filename": tmp_path.name}
+        )
         entry.update({k: analyzed.get(k) for k in ("analysis", "analysis_version", "usable", "status", "skip_reason", "clip_start", "clip_end")})
 
     # 上傳成功才替換舊檔；失敗則保留舊檔與舊分析
@@ -550,8 +606,8 @@ def update_layer_settings(
     _require_journey_owner(meta, x_account_token)
     current = mix_settings(meta)
     incoming = body.model_dump(exclude_none=True) if hasattr(body, "model_dump") else body.dict(exclude_none=True)
-    if "rhythm_layout" in incoming and incoming["rhythm_layout"] not in ("intro", "background"):
-        raise HTTPException(status_code=400, detail="rhythm_layout 只能是 intro 或 background")
+    if "rhythm_layout" in incoming and incoming["rhythm_layout"] not in ("intro", "background", "phrases"):
+        raise HTTPException(status_code=400, detail="rhythm_layout 只能是 intro、background 或 phrases")
     current.update(incoming)
     meta["layer_mix"] = current
     bump_layers_version(meta)
@@ -646,6 +702,16 @@ def remake_preview(journey_id: str):
 @router.post("/api/journey/{journey_id}/lyrics/regenerate")
 def regenerate_lyrics(journey_id: str):
     meta = _meta_or_404(journey_id)
+    from app.bridge.common import BridgeError, client_enabled
+
+    if client_enabled():
+        from app.bridge.client import execute
+
+        try:
+            meta = execute(journey_id, "regenerate")
+        except BridgeError as e:
+            raise HTTPException(status_code=503, detail=str(e)) from e
+        return {"ok": True, "lyrics": meta["lyrics"]}
     dest = load_destination(meta.get("destination") or "suao")
     if not dest:
         raise HTTPException(status_code=400, detail="目的地無效")
@@ -913,9 +979,85 @@ def cancel_finalize(journey_id: str):
 
 
 @router.get("/api/music-queue")
-def music_queue_status():
+def music_queue_status(local: int = 0):
     """遊客按製作前可看：前面有幾首、現在按下大約多久完成。"""
-    return music_queue.status()
+    info = music_queue.status()
+    try:
+        from app.ops.preflight import queue_summary
+        from app.ops.perf_settings import get
+
+        if not local and get().get("enabled"):
+            shared = queue_summary()
+            info = dict(info)
+            running = max(shared["running"], int(info.get("running") or 0))
+            waiting = max(shared["waiting"], int(info.get("waiting") or 0))
+            total = max(shared["queued_total"], int(info.get("running") or 0) + int(info.get("waiting") or 0))
+            info["shared_running"] = running
+            info["shared_waiting"] = waiting
+            info["shared_total"] = total
+            info["shared_eta_new_sec"] = (
+                shared["estimated_new_sec"] if total == shared["queued_total"]
+                else round(shared["estimated_song_sec"] * (total + 1))
+            )
+    except Exception as e:
+        print(f"[journey] shared queue skip: {e}")
+    return info
+
+
+_visitor_warm_lock = __import__("threading").Lock()
+_visitor_warm_last = [0.0]
+
+
+@router.post("/api/journey-prewarm")
+def visitor_prewarm():
+    """遊客填寫故事時預先熱機；只使用已載入的本機 Gemma。"""
+    from app.bridge.common import client_enabled
+
+    if client_enabled():
+        from app.bridge.client import request
+
+        try:
+            r = request("POST", "/bridge/prewarm", timeout=(3, 5))
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        return {"ok": True, "skipped": "unavailable"}
+    from app.ops.perf_settings import get
+
+    if not get().get("visitor_prewarm"):
+        return {"ok": True, "skipped": "disabled"}
+    if not _visitor_warm_lock.acquire(blocking=False):
+        return {"ok": True, "skipped": "running"}
+    try:
+        now = time.time()
+        if now - _visitor_warm_last[0] < 180:
+            return {"ok": True, "skipped": "recent"}
+        from app.ops import preflight
+
+        if preflight.busy_state()["busy"]:
+            return {"ok": True, "skipped": "busy"}
+        if not preflight.find_gemma(preflight.loaded_models()):
+            return {"ok": True, "skipped": "not_loaded"}
+        _visitor_warm_last[0] = now
+    except Exception as e:
+        _visitor_warm_lock.release()
+        print(f"[journey] prewarm skip: {e}")
+        return {"ok": True, "skipped": "unavailable"}
+
+    def work():
+        try:
+            from app.ops import preflight
+
+            if not preflight.busy_state()["busy"]:
+                preflight.warm_gemma()
+        except Exception as e:
+            print(f"[journey] prewarm skip: {e}")
+        finally:
+            _visitor_warm_lock.release()
+
+    __import__("threading").Thread(target=work, name="visitor-prewarm", daemon=True).start()
+    return {"ok": True, "started": True}
 
 
 @router.post("/api/journey/{journey_id}/finalize-voice")

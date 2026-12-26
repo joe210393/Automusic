@@ -25,6 +25,35 @@ from app.ops.admin_router import router as admin_router
 app.include_router(journey_router)
 app.include_router(admin_router)
 
+
+@app.middleware("http")
+async def protect_legacy_generation(request: Request, call_next):
+    from fastapi.responses import JSONResponse
+    from app.bridge.common import authorized, client_enabled, configured_token
+
+    path = request.url.path
+    legacy = (
+        "/lm", "/v1", "/acestep", "/render-midi", "/svs", "/vc",
+    )
+    is_legacy = any(path == p or path.startswith(p + "/") for p in legacy)
+    if client_enabled():
+        cloud_blocked = is_legacy or path in {
+            "/generate-lyrics", "/generate-lyrics-ai", "/ai-compose",
+            "/render-audio", "/render-music", "/compose-from-audio",
+            "/sync-recordings",
+        }
+        if cloud_blocked:
+            return JSONResponse({"detail": "請使用旅行網站建立歌曲"}, status_code=404)
+    elif is_legacy and not (path.startswith("/lm/") or path.startswith("/v1/")):
+        # Direct local access remains available; requests arriving through a public
+        # tunnel must authenticate before using generation or rendering proxies.
+        public = any(h in request.headers for h in (
+            "x-forwarded-for", "x-forwarded-host", "forwarded", "cf-connecting-ip",
+        ))
+        if public and (not configured_token() or not authorized(request.headers.get("authorization", ""))):
+            return JSONResponse({"detail": "未授權"}, status_code=401)
+    return await call_next(request)
+
 # 工程實驗室（原六步驟 Demo）— 路徑維持 /web，勿改壞
 frontend_dir = Path(__file__).parent / "frontend"
 if frontend_dir.exists():
@@ -57,7 +86,9 @@ _default_lm_urls = [
 # /lm 代理的轉發目標（本地 LM Studio）
 LM_PROXY_TARGET = os.getenv("LM_PROXY_TARGET", "http://127.0.0.1:1234")
 # 公開 ngrok 的 /lm 與 /v1 必須帶這個標頭，避免外人直接叫 LM Studio
-LM_PROXY_TOKEN = os.getenv("LM_PROXY_TOKEN", "automusic-lm-proxy")
+LM_PROXY_TOKEN = os.getenv("LM_PROXY_TOKEN", "").strip()
+if LM_PROXY_TOKEN == "automusic-lm-proxy":
+    LM_PROXY_TOKEN = ""
 
 
 def lm_call_headers() -> dict:
@@ -318,6 +349,35 @@ async def api_info():
 @app.get("/health")
 async def health():
     """開機就緒檢查：DiffSinger / Seed-VC / ACE-Step / LM Studio / 原聲渲染。"""
+    from app.bridge.common import BridgeError, client_enabled
+
+    if client_enabled():
+        from app.bridge.client import health as bridge_health
+
+        try:
+            data = await run_in_threadpool(bridge_health)
+        except BridgeError as e:
+            return {
+                "ok": False,
+                "bridge": False,
+                "lm_studio": False,
+                "acestep": False,
+                "error": str(e),
+                "persistent_storage": Path("/voice").is_mount(),
+            }
+        return {
+            "ok": data["ok"],
+            "bridge": True,
+            "lm_studio": data["lm_studio"]["ok"],
+            "lm_model": data["lm_studio"]["model"],
+            "acestep": data["acestep"]["ok"],
+            "acestep_model": data["acestep"]["model"],
+            "acestep_lm": data["acestep"]["lm_model"],
+            "acestep_thinking_effective": data["acestep"]["thinking"],
+            "error": data["lm_studio"].get("error") or data["acestep"].get("error"),
+            "persistent_storage": Path("/voice").is_mount(),
+            "commit": os.getenv("RAILWAY_GIT_COMMIT_SHA") or os.getenv("AUTOMUSIC_COMMIT"),
+        }
     from app.voice import svs as _svs
     from app.voice import neural_vc as _vc
     from app.voice import acestep as _ace
@@ -538,7 +598,7 @@ async def lm_proxy(path: str, request: Request):
     import hmac
 
     got = request.headers.get("x-automusic-lm-token") or ""
-    if not hmac.compare_digest(got, LM_PROXY_TOKEN):
+    if not LM_PROXY_TOKEN or not hmac.compare_digest(got.encode(), LM_PROXY_TOKEN.encode()):
         raise HTTPException(status_code=401, detail="LM 代理未授權")
     target = f"{LM_PROXY_TARGET.rstrip('/')}/{path}"
     body = await request.body()
@@ -857,6 +917,8 @@ def generate_lyrics_ai(request: AILyricsRequest):  # 同步函式：跑在 threa
 
     # 全部連不上或解析失敗：退回模板式歌詞
     detail = "；".join(errors[-3:]) if errors else "沒有可用的 LM Studio 網址"
+    if os.getenv("JOURNEY_NATIVE_ONLY", "0").strip().lower() in ("1", "true", "yes"):
+        raise HTTPException(status_code=502, detail=f"本機 LM Studio 作詞失敗，原生驗收不會改用模板歌詞。{detail}")
     print(f"[generate-lyrics-ai] 改用模板歌詞：{detail}")
     from app.lyrics.generator import generate_lyrics as gen_lyrics
 

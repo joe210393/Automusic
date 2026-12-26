@@ -10,9 +10,11 @@
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import secrets
+import tempfile
 import string
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -26,6 +28,9 @@ _default_root = (
 )
 JOURNEYS_ROOT = Path(os.getenv("JOURNEYS_DIR", str(_default_root)))
 JOURNEYS_ROOT.mkdir(parents=True, exist_ok=True)
+
+# Dedicated worker jobs each receive an isolated journey directory.
+JOB_ROOT: contextvars.ContextVar[Optional[Path]] = contextvars.ContextVar("journey_job_root", default=None)
 
 SAFE_ID_RE = __import__("re").compile(r"^[A-Za-z0-9_-]{8,64}$")
 SLUG_ALPHABET = string.ascii_lowercase + string.digits
@@ -53,7 +58,8 @@ def new_slug(length: int = 8) -> str:
 def journey_dir(journey_id: str) -> Path:
     if not SAFE_ID_RE.match(journey_id):
         raise ValueError("invalid journey id")
-    return JOURNEYS_ROOT / journey_id
+    root = JOB_ROOT.get()
+    return (root if root is not None else JOURNEYS_ROOT) / journey_id
 
 
 def ensure_layout(journey_id: str) -> Path:
@@ -76,11 +82,16 @@ def load_meta(journey_id: str) -> Dict[str, Any]:
 
 
 def save_meta(journey_id: str, meta: Dict[str, Any]) -> None:
-    ensure_layout(journey_id)
+    root = ensure_layout(journey_id)
     meta["updated"] = _now_iso()
-    meta_path(journey_id).write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    data = json.dumps(meta, ensure_ascii=False, indent=2)
+    fd, tmp = tempfile.mkstemp(prefix=".meta-", suffix=".tmp", dir=root)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(tmp, meta_path(journey_id))
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def create_journey(destination: str = "suao", account_id: Optional[str] = None) -> Dict[str, Any]:

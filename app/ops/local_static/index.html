@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>本機音樂服務</title>
+  <style>
+    :root {
+      --ink: #1a2b4a;
+      --muted: #5c6b7a;
+      --paper: #f7f4ef;
+      --panel: #fffdf9;
+      --line: rgba(26, 43, 74, 0.14);
+      --navy: #1a2b4a;
+      --warn: #8a3b12;
+      --ok: #1d5c45;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "PingFang TC", "Noto Sans TC", sans-serif;
+      background: var(--paper);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    main { width: min(920px, 100%); margin: 0 auto; padding: 28px 16px 64px; }
+    h1 { margin: 0 0 8px; font-size: 28px; }
+    p { margin: 0 0 16px; color: var(--muted); }
+    .status-line { min-height: 1.5em; color: var(--ink); }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 16px;
+    }
+    h2 { margin: 0 0 10px; font-size: 16px; }
+    dl { margin: 0; display: grid; grid-template-columns: 8.5em 1fr; gap: 6px 10px; }
+    dt { color: var(--muted); }
+    dd { margin: 0; }
+    .modes { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+    button {
+      min-height: 44px;
+      border: 0;
+      border-radius: 10px;
+      padding: 0 14px;
+      font: inherit;
+      background: var(--navy);
+      color: white;
+      cursor: pointer;
+    }
+    button.secondary { background: #e7eef3; color: var(--navy); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button:focus-visible { outline: 3px solid #7aa2c7; outline-offset: 2px; }
+    .busy { color: var(--warn); }
+    .ok { color: var(--ok); }
+    @media (max-width: 720px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>本機音樂服務</h1>
+    <p>只在這台電腦使用。正式站與驗收站共用 ACE，切換前會同時檢查兩邊佇列。</p>
+    <p id="banner" class="status-line">正在讀取狀態…</p>
+    <section style="margin-bottom:12px">
+      <h2>活動前準備</h2>
+      <p>檢查服務、模型、佇列、磁碟、記憶體、網站及混音，並預先熱機。</p>
+      <button type="button" id="btnPrepare">活動前一鍵準備</button>
+      <dl style="margin-top:14px">
+        <dt>預估生成時間</dt><dd id="estimate">未讀取</dd>
+        <dt>排隊人數</dt><dd id="queueCount">未讀取</dd>
+      </dl>
+      <p id="prepareResult" style="margin-top:12px" aria-live="polite"></p>
+      <dl id="prepareChecks"></dl>
+    </section>
+    <div class="grid">
+      <section>
+        <h2>目前模式</h2>
+        <dl>
+          <dt>模式</dt><dd id="mode">未讀取</dd>
+          <dt>ACE</dt><dd id="ace">未讀取</dd>
+          <dt>Gemma 12B</dt><dd id="gemma">未讀取</dd>
+        </dl>
+        <div class="modes">
+          <button type="button" data-mode="activity">活動模式</button>
+          <button type="button" class="secondary" data-mode="general">一般模式</button>
+          <button type="button" class="secondary" data-mode="sleep">休眠模式</button>
+        </div>
+      </section>
+      <section>
+        <h2>生成佇列</h2>
+        <dl>
+          <dt>正式站</dt><dd id="prodQueue">未讀取</dd>
+          <dt>驗收站</dt><dd id="nativeQueue">未讀取</dd>
+          <dt>可否休眠</dt><dd id="sleepGate">未讀取</dd>
+        </dl>
+      </section>
+      <section>
+        <h2>記憶體</h2>
+        <dl>
+          <dt>系統剩餘</dt><dd id="memFree">未讀取</dd>
+          <dt>Swap</dt><dd id="swap">未讀取</dd>
+          <dt>ACE RSS</dt><dd id="aceRss">未讀取</dd>
+          <dt>LM Studio</dt><dd id="lmRss">未讀取</dd>
+        </dl>
+        <p id="memNote"></p>
+      </section>
+      <section>
+        <h2>切換結果</h2>
+        <p id="result">尚未切換。</p>
+      </section>
+    </div>
+  </main>
+  <script>
+    const labels = { activity: "活動", general: "一般", sleep: "休眠" };
+    const banner = document.getElementById("banner");
+    const result = document.getElementById("result");
+
+    function queueText(side) {
+      const q = (side && side.queue) || {};
+      const jobs = (side && side.journeys) || [];
+      if (!side || side.reachable === false) return "無法連線";
+      return `進行中 ${q.running || 0}，等待 ${q.waiting || 0}，忙碌旅程 ${jobs.length}`;
+    }
+
+    function render(data) {
+      document.getElementById("mode").textContent = labels[data.mode] || data.mode;
+      document.getElementById("ace").textContent = data.ace.up
+        ? `${data.ace.model || "已啟動"} / ${data.ace.lm || "LM"}`
+        : "未啟動";
+      document.getElementById("gemma").textContent = data.gemma.loaded
+        ? `${data.gemma.status || "已載入"} ${data.gemma.size || ""}`.trim()
+        : "未載入";
+      document.getElementById("prodQueue").textContent = queueText(data.jobs.production);
+      document.getElementById("nativeQueue").textContent = queueText(data.jobs.native);
+      const gate = document.getElementById("sleepGate");
+      gate.textContent = data.sleep_blocked ? "有生成工作，禁止休眠" : "可以切換";
+      gate.className = data.sleep_blocked ? "busy" : "ok";
+      document.getElementById("memFree").textContent = data.memory.memory_free || "未讀取";
+      document.getElementById("swap").textContent = data.memory.swap || "未讀取";
+      const aceRss = (data.memory.ace_processes || []).map((p) => `${p.rss_mb ?? "未讀取"} MB`).join("、") || "未讀取";
+      document.getElementById("aceRss").textContent = aceRss;
+      document.getElementById("lmRss").textContent = `${data.memory.lm_rss_mb_sum ?? "未讀取"} MB`;
+      document.getElementById("memNote").textContent = data.memory.note || "";
+      document.querySelector('[data-mode="sleep"]').disabled = !!data.sleep_blocked;
+      banner.textContent = data.jobs.busy ? "目前有生成工作，不會自動休眠。" : "服務狀態已更新。";
+    }
+
+    async function refresh() {
+      const res = await fetch("/api/status");
+      render(await res.json());
+    }
+
+    async function setMode(mode) {
+      result.textContent = "切換中…";
+      const res = await fetch("/api/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        result.textContent = data.detail || "切換失敗";
+        await refresh();
+        return;
+      }
+      result.textContent = `已切到${labels[mode] || mode}。`;
+      render(data.status);
+    }
+
+    document.querySelectorAll("[data-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => setMode(btn.dataset.mode));
+    });
+    function durationText(sec) {
+      const s = Math.max(0, Math.round(sec || 0));
+      return `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
+    }
+    function renderQueue(q) {
+      document.getElementById("estimate").textContent =
+        `每首約 ${durationText(q.estimated_song_sec)}；現在開始約 ${durationText(q.estimated_new_sec)}`;
+      document.getElementById("queueCount").textContent =
+        `${q.queued_total} 人（製作中 ${q.running}，等待 ${q.waiting}）`;
+    }
+    async function refreshQueue() {
+      const res = await fetch("/api/preflight/queue");
+      if (!res.ok) throw new Error("queue");
+      renderQueue(await res.json());
+    }
+    document.getElementById("btnPrepare").addEventListener("click", async () => {
+      const btn = document.getElementById("btnPrepare");
+      const out = document.getElementById("prepareResult");
+      const list = document.getElementById("prepareChecks");
+      btn.disabled = true;
+      out.textContent = "正在檢查與準備，首次啟動模型可能需要數分鐘…";
+      list.replaceChildren();
+      try {
+        const res = await fetch("/api/preflight", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "準備失敗");
+        for (const c of data.checks || []) {
+          const dt = document.createElement("dt");
+          const dd = document.createElement("dd");
+          dt.textContent = c.name;
+          dd.textContent = `${c.level === "ok" ? "正常" : c.level === "warn" ? "注意" : "異常"}：${c.detail}`;
+          dd.className = c.level === "ok" ? "ok" : "busy";
+          list.append(dt, dd);
+        }
+        if (data.queue) renderQueue(data.queue);
+        out.textContent = data.error || (data.busy
+          ? "檢查完成。目前有生成工作，未重啟或卸載模型。"
+          : data.ok ? "活動前準備完成。" : "部分項目未通過，請查看上方檢查結果。");
+        await refresh();
+      } catch (e) {
+        out.textContent = `準備失敗：${e.message || e}`;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    refresh().catch(() => { banner.textContent = "讀取狀態失敗。"; });
+    refreshQueue().catch(() => {});
+    setInterval(() => {
+      refresh().catch(() => {});
+      refreshQueue().catch(() => {});
+    }, 5000);
+  </script>
+</body>
+</html>

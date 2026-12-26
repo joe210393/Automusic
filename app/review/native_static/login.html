@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>蘇澳拾音｜原生架構驗收</title>
+  <style>
+    body { margin: 0; font-family: "PingFang TC", sans-serif; background: #f6f1e8; color: #1a2b4a; }
+    main { max-width: 420px; margin: 12vh auto; padding: 24px; background: #fffdf9; border-radius: 16px; }
+    h1 { font-size: 24px; margin: 0 0 8px; }
+    p { color: #5c6b7a; line-height: 1.5; }
+    input, button { width: 100%; min-height: 44px; margin-top: 10px; font: inherit; border-radius: 10px; }
+    input { border: 1px solid rgba(26,43,74,.14); padding: 8px 12px; box-sizing: border-box; }
+    button { border: 0; background: #1a2b4a; color: white; }
+    .err { color: #9b2c2c; min-height: 1.4em; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>原生架構驗收</h1>
+    <p>登入後進入完整遊客流程。歌詞由本機 LM Studio 撰寫，歌曲由本機 ACE-STEP 生成。</p>
+    <label for="code">驗證碼</label>
+    <input id="code" type="password" autocomplete="one-time-code" />
+    <button id="go" type="button">進入</button>
+    <p id="status" class="err"></p>
+  </main>
+  <script>
+    document.getElementById("go").onclick = async () => {
+      const status = document.getElementById("status");
+      status.textContent = "";
+      const res = await fetch("/api/review/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: document.getElementById("code").value }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        status.textContent = data.detail || "登入失敗";
+        return;
+      }
+      location.href = "/";
+    };
+  </script>
+</body>
+</html>

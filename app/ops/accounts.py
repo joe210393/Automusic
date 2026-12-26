@@ -7,9 +7,11 @@
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import secrets
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -29,10 +31,22 @@ FREE_FINALIZE_LIMIT = int(os.getenv("FREE_FINALIZE_LIMIT", "0"))
 PAID_FINALIZE_LIMIT = int(os.getenv("PAID_FINALIZE_LIMIT", "0"))
 
 
+_registration_lock = threading.RLock()
+
+
+def _serialized_registration(fn):
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _registration_lock:
+            return fn(*args, **kwargs)
+    return wrapped
+
+
 def _path(account_id: str) -> Path:
     return ACCOUNTS_ROOT / f"{account_id}.json"
 
 
+@_serialized_registration
 def create_account(email: str, display_name: str = "") -> Dict[str, Any]:
     email = email.strip().lower()
     if "@" not in email or len(email) > 120:
@@ -67,9 +81,15 @@ def _load_index() -> dict:
 
 
 def _save_index(idx: dict) -> None:
-    (ACCOUNTS_ROOT / "index.json").write_text(
-        json.dumps(idx, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(prefix=".index-", suffix=".tmp", dir=ACCOUNTS_ROOT)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(idx, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, ACCOUNTS_ROOT / "index.json")
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def get_account(account_id: str) -> Optional[Dict[str, Any]]:
@@ -102,6 +122,7 @@ def get_by_email(email: str) -> Optional[Dict[str, Any]]:
     return get_account(idx[email])
 
 
+@_serialized_registration
 def get_or_create_by_email(email: str) -> Dict[str, Any]:
     email = email.strip().lower()
     existing = get_by_email(email)
@@ -110,6 +131,7 @@ def get_or_create_by_email(email: str) -> Dict[str, Any]:
     return create_account(email)
 
 
+@_serialized_registration
 def register_account(email: str, display_name: str = "") -> Dict[str, Any]:
     """註冊：email 已存在則失敗。"""
     email = email.strip().lower()

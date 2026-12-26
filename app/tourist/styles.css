@@ -926,6 +926,11 @@ textarea { min-height: 96px; resize: vertical; }
   gap: 12px;
   margin: 18px auto 8px;
 }
+.rec-wrap input[type="file"] {
+  width: min(320px, 100%);
+  min-height: 44px;
+  font: inherit;
+}
 .rec-wave {
   width: min(320px, 100%);
   height: 56px;

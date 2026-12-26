@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from app.audio.mix_layers import mix_layers_onto_base, write_mix_atomic
-from app.audio.recording_layers import analyze_file, detect_rhythm_events, load_mono
+from app.audio.recording_layers import analyze_file, classify_by_content, detect_rhythm_events, load_mono
+from app.audio.mix_layers import compress_hit_dynamics
 from app.journey.layers import sound_filename, sound_key
 
 
@@ -134,9 +135,138 @@ class RecordingLayerTests(unittest.TestCase):
                 settings=settings,
             )
             rhythm_at = (info.get("rhythm") or {}).get("placed_at") or 0
-            melody_at = (info.get("melody") or {}).get("placed_at") or 0
+            melody_places = (info.get("melody") or {}).get("placements") or []
             self.assertLess(rhythm_at, 6.5)
-            self.assertLess(melody_at, 6.5)
+            self.assertTrue(melody_places)
+            self.assertLess(melody_places[0]["start_sec"], 6.5)
+            self.assertGreaterEqual(len((info.get("rhythm") or {}).get("placements") or []), 1)
+
+    def test_weak_hits_keep_pause_without_echo_doubles(self):
+        audio = synth_rhythm()
+        # 在長停頓中加一下較弱敲擊
+        sr = 44100
+        t = 0.78
+        i = int(t * sr)
+        n = int(0.04 * sr)
+        env = np.hanning(n).astype(np.float32) * 0.22
+        audio[i : i + n] += env * np.sin(2 * np.pi * 1700 * np.arange(n) / sr).astype(np.float32)
+        det = detect_rhythm_events(audio, sr)
+        times = [e["time"] for e in det["events"]]
+        self.assertTrue(det["usable"], det.get("reason"))
+        self.assertGreaterEqual(len(times), 6, times)
+        self.assertTrue(any(abs(x - 0.78) < 0.06 for x in times), times)
+        gaps = np.diff(times)
+        self.assertTrue(np.all(gaps >= 0.08), times)
+
+    def test_continuous_water_like_is_not_dense_rhythm(self):
+        sr = 44100
+        rng = np.random.default_rng(3)
+        noise = rng.normal(0, 0.03, int(sr * 3.2)).astype(np.float32)
+        # 簡單低通，做成持續流水感
+        kernel = np.ones(24, dtype=np.float32) / 24
+        audio = np.convolve(noise, kernel, mode="same")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "water.wav"
+            _write_wav(path, audio, sr)
+            rhythm = analyze_file(str(path), "rhythm")
+            melody = analyze_file(str(path), "melody")
+        self.assertEqual(rhythm.get("texture"), "continuous")
+        self.assertEqual(rhythm.get("source_kind"), "continuous")
+        self.assertLessEqual((rhythm.get("clip_end") or 0) - (rhythm.get("clip_start") or 0), 2.5)
+        self.assertEqual(melody.get("source_kind"), "continuous")
+        self.assertFalse(rhythm.get("events"))
+        from app.audio.recording_layers import mix_class_for
+        self.assertEqual(mix_class_for("melody", melody), "environment")
+        self.assertEqual(mix_class_for("rhythm", rhythm), "environment")
+
+    def test_same_recording_not_stacked_on_both_tracks(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            base = td / "base.wav"
+            clip = td / "same.wav"
+            _write_wav(base, synth_base())
+            _write_wav(clip, synth_rhythm())
+            analysis = analyze_file(str(clip), "rhythm")
+            _, _, report = mix_layers_onto_base(
+                base,
+                rhythm={"path": str(clip), "analysis": {**analysis, "usable": True}},
+                melody={"path": str(clip), "analysis": {**analysis, "usable": True, "clip_start": analysis.get("clip_start"), "clip_end": analysis.get("clip_end")}},
+                settings={"enabled": True, "rhythm_gain": 0.26, "melody_gain": 0.16, "rhythm_mute": False, "melody_mute": False},
+            )
+            rhythm_used = bool((report.get("rhythm") or {}).get("used"))
+            melody_used = bool((report.get("melody") or {}).get("used"))
+            env = report.get("environment")
+            env_used = bool(env.get("used")) if isinstance(env, dict) else False
+            self.assertEqual(sum([rhythm_used, melody_used, env_used]), 1)
+
+    def test_environment_and_rhythm_repeat_without_full_loop(self):
+        sr = 44100
+        water_src = Path("/Users/hung-weichen/.automusic-qa/2026-12-24/mix-src/05/water-melody.wav")
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            base = td / "base.wav"
+            rhythm = td / "rhythm.wav"
+            env = td / "water.wav"
+            _write_wav(base, synth_base(seconds=48.0), sr)
+            _write_wav(rhythm, synth_rhythm(), sr)
+            if water_src.exists():
+                env.write_bytes(water_src.read_bytes())
+            else:
+                t = np.arange(int(sr * 3.2)) / sr
+                water = (0.04 * np.sin(2 * np.pi * 180 * t) + 0.02 * np.sin(2 * np.pi * 420 * t)).astype(np.float32)
+                _write_wav(env, water, sr)
+            _, _, report = mix_layers_onto_base(
+                base,
+                materials=[
+                    {"path": str(rhythm), "role": "rhythm", "filename": "rhythm.wav", "analysis": analyze_file(str(rhythm), "rhythm")},
+                    {"path": str(env), "role": "melody", "filename": "water.wav", "analysis": analyze_file(str(env), "melody")},
+                ],
+                song_bpm=100,
+                song_key="A",
+                settings={"enabled": True, "profile": "natural", "rhythm_layout": "phrases", "rhythm_repeats": 4, "environment_sections": 3},
+            )
+            rhythm_places = (report.get("rhythm") or {}).get("placements") or []
+            env_info = report.get("environment") or {}
+            env_places = env_info.get("placements") or []
+            self.assertGreaterEqual(len(rhythm_places), 3)
+            self.assertLessEqual(len(rhythm_places), 5)
+            self.assertGreaterEqual(len(env_places), 2)
+            self.assertLessEqual(len(env_places), 4)
+            self.assertFalse((report.get("melody") or {}).get("used"))
+            span = rhythm_places[-1] - rhythm_places[0]
+            self.assertGreater(span, 12.0)
+            self.assertLess(span, 46.0)
+
+    def test_hit_dynamics_keep_order_and_timing(self):
+        audio = synth_rhythm()
+        # 把其中幾下故意做得很小聲
+        sr = 44100
+        audio[int(0.42 * sr) : int(0.48 * sr)] *= 0.12
+        audio[int(1.36 * sr) : int(1.42 * sr)] *= 0.10
+        events = detect_rhythm_events(audio, sr)["events"]
+        clip = audio.copy()
+        compressed, rows = compress_hit_dynamics(clip, sr, events, 0.0, target_db=12.0)
+        self.assertEqual(len(rows), len(events))
+        before = [r["rel_db_before"] for r in rows]
+        after = [r["rel_db_after"] for r in rows]
+        self.assertEqual(sorted(range(len(before)), key=lambda i: before[i]), sorted(range(len(after)), key=lambda i: after[i]))
+        self.assertLessEqual(rows[0]["range_db_after"], 14.5)
+        self.assertGreaterEqual(rows[0]["range_db_after"], 8.0)
+        self.assertAlmostEqual(rows[0]["time"], events[0]["time"], places=3)
+        gap = compressed[int(0.70 * sr) : int(0.90 * sr)]
+        self.assertLess(float(np.max(np.abs(gap))), 0.05)
+
+    def test_content_classification_ignores_filename_and_role_hint(self):
+        desk = Path("/Users/hung-weichen/Downloads/Desk.wav")
+        bird = Path("/Users/hung-weichen/Downloads/Bird.wav")
+        water = Path("/Users/hung-weichen/Downloads/Water.wav")
+        mixed = Path("/Users/hung-weichen/Downloads/Mixed.wav")
+        if not all(p.exists() for p in (desk, bird, water, mixed)):
+            self.skipTest("缺少既有授權測試素材")
+        self.assertEqual(classify_by_content(str(desk))["content_class"], "rhythm")
+        self.assertEqual(classify_by_content(str(bird))["content_class"], "melody")
+        self.assertEqual(classify_by_content(str(water))["content_class"], "environment")
+        self.assertEqual(classify_by_content(str(mixed))["content_class"], "skip")
 
     def test_feature_flag_off_returns_base(self):
         os.environ["JOURNEY_RECORDING_LAYERS"] = "0"

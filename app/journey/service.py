@@ -141,6 +141,12 @@ PREVIEW_ENABLED = os.getenv("JOURNEY_PREVIEW", "0").strip().lower() in ("1", "tr
 
 def run_compose(journey_id: str) -> dict:
     """素材→旋律→歌詞→伴奏預覽。"""
+    from app.bridge.common import client_enabled
+
+    if client_enabled():
+        from app.bridge.client import execute
+
+        return execute(journey_id, "compose")
     meta = store.load_meta(journey_id)
     dest = load_destination(meta.get("destination") or "suao")
     if not dest:
@@ -234,11 +240,23 @@ def run_compose(journey_id: str) -> dict:
     meta["status"] = "preview"
     _step(meta, "旅行歌曲誕生了")
     store.save_meta(journey_id, meta)
+    try:
+        from app.journey.layers import precompute_journey_layers
+
+        precompute_journey_layers(meta)
+    except Exception as e:
+        print(f"[journey] recording precompute skip: {e}")
     return meta
 
 
 def run_remake_preview(journey_id: str) -> dict:
     """同一旋律／歌詞，只重抽真實樂器編曲（不重跑 ACE、不重作詞）。"""
+    from app.bridge.common import client_enabled
+
+    if client_enabled():
+        from app.bridge.client import execute
+
+        return execute(journey_id, "remake_preview")
     meta = store.load_meta(journey_id)
     if not meta.get("notes") or not meta.get("lyrics"):
         raise RuntimeError("請先完成創作")
@@ -297,6 +315,10 @@ def _master_one_candidate(src: Path, out_dir: Path, cid: str) -> str:
             shutil.copy2(src, mp3_path)
     else:
         mastered = master_to_mp3(str(src), out_mp3=str(mp3_path))
+        from app.bridge.common import BridgeError, worker_enabled
+
+        if worker_enabled() and (not mastered or not Path(mastered).exists()):
+            raise BridgeError("本機母帶處理失敗，請稍後再試。")
         if not mastered or not Path(mastered).exists():
             converted = compress_to_mp3(str(src))
             if not converted or not Path(converted).exists():
@@ -365,6 +387,31 @@ def _remember_ace(meta: dict, ace_stats: dict, take_count: int) -> None:
 
     if not ace_stats:
         return
+    try:
+        from app.ops.native_log import append_native_log
+
+        append_native_log(
+            {
+                "engine": "ace_step",
+                "ok": True,
+                "journey_id": meta.get("id"),
+                "model": ace_stats.get("model"),
+                "lm_model": ace_stats.get("loaded_lm_model") or getattr(_ace, "ACESTEP_LM_MODEL", None),
+                "via": ace_stats.get("via") or "local",
+                "thinking": ace_stats.get("thinking"),
+                "thinking_effective": ace_stats.get("thinking_effective"),
+                "shift": ace_stats.get("shift"),
+                "inference_steps": ace_stats.get("inference_steps"),
+                "duration_sec": ace_stats.get("duration_sec"),
+                "audio_format": ace_stats.get("audio_format"),
+                "seed": ace_stats.get("seed"),
+                "elapsed_ms": ace_stats.get("elapsed_ms"),
+                "caption_mode": ace_stats.get("caption_mode"),
+                "metas_mode": ace_stats.get("metas_mode"),
+            }
+        )
+    except Exception as e:
+        print(f"[journey] native ace log skip: {e}")
     meta["ace_params"] = {
         "model": ace_stats.get("model"),
         "shift": ace_stats.get("shift"),
@@ -413,6 +460,12 @@ def _remember_ace(meta: dict, ace_stats: dict, take_count: int) -> None:
 
 def run_finalize_ai(journey_id: str) -> dict:
     """一趟旅程只做一首 AI 成品；不喜歡請遊客重新走一趟（重新收音、寫詞）。"""
+    from app.bridge.common import client_enabled
+
+    if client_enabled():
+        from app.bridge.client import execute
+
+        return execute(journey_id, "finalize")
     from app.voice.singer_templates import get_template, is_valid_singer_id
 
     meta = store.load_meta(journey_id)
@@ -431,7 +484,10 @@ def run_finalize_ai(journey_id: str) -> dict:
 
     from app.voice import acestep as _ace
 
-    if not _ace.is_available():
+    from app.ops.native_log import native_only
+
+    ace_ready = _ace.local_available() if native_only() else _ace.is_available()
+    if not ace_ready:
         raise RuntimeError("AI 唱歌引擎未連線，請確認本機 ACE-Step 已啟動後再試")
 
     out_dir = store.output_dir(journey_id)
@@ -439,6 +495,23 @@ def run_finalize_ai(journey_id: str) -> dict:
         candidate, ace_stats = _generate_one_take(meta, out_dir, _candidate_id(0), 0)
     except Exception as e:
         print(f"[journey] ACE-Step failed: {e}")
+        try:
+            from app.ops.native_log import append_native_log
+
+            append_native_log(
+                {
+                    "engine": "ace_step",
+                    "ok": False,
+                    "journey_id": journey_id,
+                    "error": str(e)[:300],
+                }
+            )
+        except Exception:
+            pass
+        from app.bridge.common import BridgeError
+
+        if isinstance(e, BridgeError):
+            raise e
         raise RuntimeError("AI 唱歌製作失敗，請稍後再試") from e
 
     # 剛轉出的候選是乾淨底檔，先備份再混；同時改讀最新收音，避免舊工作覆寫重錄
@@ -476,12 +549,38 @@ def _publish_candidate_as_final(meta: dict, out_dir: Path, candidate_file: str) 
         shutil.copy2(src, src_base)
     shutil.copy2(src_base, dest_base)
     shutil.copy2(src_base, dest)
+    from app.ops.perf_settings import get as perf_get
+
+    kind = f"candidate-{Path(candidate_file).stem[len('candidate_'):]}"
+    previous_cache = meta.get("layer_mix_cache")
+    previous_candidate = previous_cache.get(kind) if isinstance(previous_cache, dict) else None
+    previous_report = meta.get("layer_mix_report")
     merge_live_layer_state(meta)
-    apply_layers_to_output(meta, "final.mp3", kind="final")
+    from app.journey.layers import reuse_candidate_mix
+
+    if perf_get().get("reuse_mix") and previous_candidate:
+        # The candidate mix may not have been saved to disk yet.
+        # reuse_candidate_mix still verifies it against the latest recordings.
+        current_cache = meta.get("layer_mix_cache")
+        current_cache = dict(current_cache) if isinstance(current_cache, dict) else {}
+        if kind not in current_cache:
+            current_cache[kind] = previous_candidate
+            meta["layer_mix_cache"] = current_cache
+            if not meta.get("layer_mix_report") and previous_report:
+                meta["layer_mix_report"] = previous_report
+
+    if not reuse_candidate_mix(meta, candidate_file):
+        apply_layers_to_output(meta, "final.mp3", kind="final")
 
 
 def pick_final_candidate(journey_id: str, choice: str) -> dict:
     """舊旅程（曾一次做多版）從候選中選定一首寫入 final.mp3。"""
+    from app.bridge.common import client_enabled
+
+    if client_enabled():
+        from app.bridge.client import execute
+
+        return execute(journey_id, "pick_final", args={"choice": choice})
     meta = store.load_meta(journey_id)
     cands = meta.get("final_candidates") or []
     if not cands:
@@ -515,6 +614,12 @@ def pick_final_candidate(journey_id: str, choice: str) -> dict:
 
 def run_finalize_voice(journey_id: str) -> dict:
     """在已有 AI 版的前提下，另存聲紋版（不覆蓋 final_file）。"""
+    from app.bridge.common import client_enabled
+
+    if client_enabled():
+        from app.bridge.client import execute
+
+        return execute(journey_id, "finalize_voice")
     meta = store.load_meta(journey_id)
     if not meta.get("notes") or not meta.get("lyrics"):
         raise RuntimeError("請先完成創作")
@@ -560,6 +665,10 @@ def _route_label(dest: dict, route_id: Optional[str]) -> str:
 
 def _generate_lyrics(keywords: List[str], style: str) -> dict:
     """複用 LM／模板作詞邏輯（與 /generate-lyrics-ai 相同策略）。"""
+    from app.bridge.common import BridgeError, client_enabled
+
+    if client_enabled():
+        raise BridgeError("請透過旅行網站使用本機 LM Studio 作詞。")
     import requests
     from app.lyrics.ai_writer import build_lyrics_prompts, parse_lyrics_from_message
 
@@ -571,6 +680,8 @@ def _generate_lyrics(keywords: List[str], style: str) -> dict:
         + system_prompt
     )
 
+    from app.ops.native_log import append_native_log, native_only
+
     lm_urls = []
     if os.getenv("LM_STUDIO_URL"):
         lm_urls = [os.getenv("LM_STUDIO_URL")]
@@ -581,6 +692,10 @@ def _generate_lyrics(keywords: List[str], style: str) -> dict:
             "http://127.0.0.1:1234/v1/chat/completions",
             "https://tactually-venerable-inez.ngrok-free.dev/lm/v1/chat/completions",
         ]
+    if native_only():
+        lm_urls = [u for u in lm_urls if "127.0.0.1" in u or "localhost" in u]
+        if not lm_urls:
+            raise RuntimeError("原生驗收只允許本機 LM Studio，目前沒有本機網址")
     model = os.getenv("LM_STUDIO_MODEL", "google/gemma-3-12b")
     max_tokens = int(os.getenv("LM_STUDIO_MAX_TOKENS", "1024"))
 
@@ -589,6 +704,8 @@ def _generate_lyrics(keywords: List[str], style: str) -> dict:
     from app.ops.metering import extract_openai_usage
 
     partial = None
+    last_error = ""
+    started = __import__("time").time()
     for url in lm_urls:
         # 少了主歌二／橋段就會退回 45 秒短歌，同一網址多問一次
         for _attempt in range(2):
@@ -598,7 +715,7 @@ def _generate_lyrics(keywords: List[str], style: str) -> dict:
                     headers={
                         "Content-Type": "application/json",
                         "ngrok-skip-browser-warning": "1",
-                        "X-Automusic-Lm-Token": os.getenv("LM_PROXY_TOKEN", "automusic-lm-proxy"),
+                        "X-Automusic-Lm-Token": os.getenv("LM_PROXY_TOKEN", ""),
                     },
                     json={
                         "model": model,
@@ -612,24 +729,82 @@ def _generate_lyrics(keywords: List[str], style: str) -> dict:
                     timeout=(4, 300),
                 )
                 if resp.status_code != 200:
+                    last_error = f"HTTP {resp.status_code}"
                     break
                 payload = resp.json()
+                from app.bridge.common import BridgeError, worker_enabled
+
+                if worker_enabled():
+                    from app.bridge.worker import CURRENT_JOB, log
+
+                    job = CURRENT_JOB.get() or {}
+                    log({
+                        "event": "lm_call",
+                        "job": job.get("id"),
+                        "journey_id": job.get("journey_id"),
+                        "url": url,
+                        "http_status": resp.status_code,
+                        "model": payload.get("model"),
+                        "response_id": payload.get("id"),
+                        "usage": payload.get("usage"),
+                        "elapsed_ms": int((__import__("time").time() - started) * 1000),
+                    })
+                    if payload.get("model") != "google/gemma-3-12b":
+                        raise BridgeError("本機 LM Studio 回傳的模型與指定模型不符，已停止作詞。")
                 parsed = parse_lyrics_from_message(payload["choices"][0]["message"])
                 if not parsed:
+                    last_error = "無法解析歌詞 JSON"
                     continue
                 usage = extract_openai_usage(payload) or {}
                 out = {**optimize_lyrics(parsed), "source": "lm_studio"}
                 if usage:
                     out["llm_usage"] = {**usage, "model": model}
                 if out.get("verse2") and out.get("bridge"):
+                    append_native_log(
+                        {
+                            "engine": "lm_studio",
+                            "ok": True,
+                            "url": url,
+                            "model": payload.get("model") or model,
+                            "temperature": 0.9,
+                            "max_tokens": max_tokens,
+                            "elapsed_ms": int((__import__("time").time() - started) * 1000),
+                            "usage": usage,
+                            "source": "lm_studio",
+                            "complete": True,
+                        }
+                    )
                     return out
                 if partial is None:
                     partial = out
             except Exception as e:
+                from app.bridge.common import BridgeError
+
+                if isinstance(e, BridgeError):
+                    raise
+                last_error = str(e)
                 print(f"[journey] lyrics LM fail ({url}): {e}")
                 break
         if partial is not None:
             break
+
+    if native_only():
+        append_native_log(
+            {
+                "engine": "lm_studio",
+                "ok": False,
+                "model": model,
+                "temperature": 0.9,
+                "max_tokens": max_tokens,
+                "elapsed_ms": int((__import__("time").time() - started) * 1000),
+                "error": last_error or "本機 LM Studio 沒有寫出完整主歌二與橋段",
+                "source": "lm_studio",
+            }
+        )
+        raise RuntimeError(
+            "本機 LM Studio 作詞失敗，原生驗收不會改用模板歌詞。"
+            + (f" {last_error}" if last_error else "")
+        )
 
     if partial is not None:
         filler = gen_lyrics(keywords, "溫暖")

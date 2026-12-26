@@ -1,6 +1,7 @@
 """讀取 destinations 內容包（可寫目錄覆寫 + 內建 seed）。"""
 from __future__ import annotations
 
+import contextvars
 import re
 from functools import lru_cache
 from typing import Any, Dict, List, Optional
@@ -18,9 +19,22 @@ def list_destinations() -> List[dict]:
     ]
 
 
-@lru_cache(maxsize=32)
+JOB_DESTINATION: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("job_destination", default=None)
+
+
 def load_destination(dest_id: str) -> Optional[Dict[str, Any]]:
+    override = JOB_DESTINATION.get()
+    if override is not None and override.get("id") == dest_id:
+        return override
+    return _load_destination(dest_id)
+
+
+@lru_cache(maxsize=32)
+def _load_destination(dest_id: str) -> Optional[Dict[str, Any]]:
     return store.get_destination(dest_id, include_disabled=True)
+
+
+load_destination.cache_clear = _load_destination.cache_clear
 
 
 def resolve_engine_style(destination: dict, mood_id: str) -> str:

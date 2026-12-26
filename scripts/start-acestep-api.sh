@@ -22,6 +22,14 @@ export TOKENIZERS_PARALLELISM=false
 export HF_HUB_DISABLE_PROGRESS_BARS="${HF_HUB_DISABLE_PROGRESS_BARS:-1}"
 export PYTHONUNBUFFERED=1
 
+# Reversible performance instrumentation; remove the enable file to disable it.
+PERF_DIR="$HOME/.automusic-qa/2026-12-26"
+if [[ -f "$PERF_DIR/profile-enabled" ]]; then
+  export PYTHONPATH="$PERF_DIR/ace-profile${PYTHONPATH:+:$PYTHONPATH}"
+  export AUTOMUSIC_ACE_PROFILE="$PERF_DIR/ace-profile.jsonl"
+  export AUTOMUSIC_ACE_CONTROL="$PERF_DIR/control.json"
+fi
+
 if [[ ! -d "$ACE_ROOT/.venv" ]]; then
   echo "[acestep] missing venv at $ACE_ROOT/.venv — run: cd $ACE_ROOT && uv sync" >&2
   exit 1

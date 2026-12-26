@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.audio.mix_layers import mix_key, mix_layers_onto_base, mix_settings, write_mix_atomic
-from app.audio.recording_layers import ANALYSIS_VERSION, analyze_file, layers_enabled
+from app.audio.recording_layers import ANALYSIS_VERSION, analyze_file, classify_by_content, layers_enabled
 from app.journey import store
 
 ROLE_MELODY = "melody"
@@ -58,6 +58,18 @@ def bump_layers_version(meta: dict) -> int:
 def analyze_sound_entry(journey_id: str, entry: dict) -> dict:
     role = entry.get("role")
     path = store.sounds_dir(journey_id) / entry["filename"]
+    from app.bridge.common import BridgeError, client_enabled
+
+    if client_enabled() and role in VALID_ROLES and path.exists():
+        from fastapi import HTTPException
+        from app.bridge.client import execute
+
+        try:
+            return execute(journey_id, "analyze", args={"entry": entry}, save=False)
+        except BridgeError as e:
+            if path.name.endswith(".uploading"):
+                path.unlink(missing_ok=True)
+            raise HTTPException(status_code=503, detail=str(e)) from e
     if role not in VALID_ROLES:
         entry["usable"] = True
         entry["status"] = "legacy"
@@ -87,6 +99,7 @@ def analyze_sound_entry(journey_id: str, entry: dict) -> dict:
                 "time": ev.get("time"),
                 "rel_strength": ev.get("rel_strength"),
                 "decay_sec": ev.get("decay_sec"),
+                "weak": ev.get("weak"),
             }
             for ev in (analysis.get("events") or [])
         ]
@@ -94,6 +107,14 @@ def analyze_sound_entry(journey_id: str, entry: dict) -> dict:
         else None,
         "notes": analysis.get("notes") if role == ROLE_MELODY else None,
         "speech": analysis.get("speech"),
+        "texture": analysis.get("texture"),
+        "source_kind": analysis.get("source_kind"),
+        "content_class": analysis.get("content_class"),
+        "sample_rate": analysis.get("sample_rate"),
+        "duration": analysis.get("duration"),
+        "rest_count": analysis.get("rest_count"),
+        "phrase_count": analysis.get("phrase_count"),
+        "pitch_span": analysis.get("pitch_span"),
     }
     entry["analysis_version"] = ANALYSIS_VERSION
     entry["usable"] = bool(analysis.get("usable"))
@@ -101,6 +122,16 @@ def analyze_sound_entry(journey_id: str, entry: dict) -> dict:
     entry["skip_reason"] = "" if entry["usable"] else (analysis.get("reason") or "未採用")
     entry["clip_start"] = analysis.get("clip_start")
     entry["clip_end"] = analysis.get("clip_end")
+    try:
+        classified = classify_by_content(str(path))
+        entry["content_class"] = classified.get("content_class")
+        entry["analysis"]["content_class"] = classified.get("content_class")
+        if classified.get("content_class") == "skip":
+            entry["usable"] = False
+            entry["status"] = "skipped"
+            entry["skip_reason"] = classified.get("reason") or entry.get("skip_reason") or "未採用"
+    except Exception:
+        entry["content_class"] = None
     return entry
 
 
@@ -190,13 +221,92 @@ def public_layer_status(meta: dict) -> dict:
                     "reason": s.get("skip_reason") or "未採用",
                 }
             )
+    report = meta.get("layer_mix_report") if isinstance(meta.get("layer_mix_report"), dict) else {}
+    settings = mix_settings(meta)
+
+    def _role_state(role: str, material: Optional[dict]) -> str:
+        has_any = any(isinstance(x, dict) and x.get("role") == role for x in (meta.get("sounds") or []))
+        if not layers_enabled() or not settings.get("enabled", True):
+            return "未啟用"
+        if settings.get(f"{role}_mute"):
+            return "已靜音"
+        if meta.get("layer_mix_error"):
+            return "混音失敗"
+        used = (report.get(role) or {}).get("used")
+        if used:
+            return "已加入"
+        if material:
+            return "可用"
+        if has_any:
+            return "未採用"
+        return "未錄"
+
     return {
         "enabled": layers_enabled(),
-        "rhythm": "已加入" if rhythm else ("未採用" if any(x.get("role") == ROLE_RHYTHM for x in (meta.get("sounds") or []) if isinstance(x, dict)) else "未錄"),
-        "melody": "已加入" if melody else ("未採用" if any(x.get("role") == ROLE_MELODY for x in (meta.get("sounds") or []) if isinstance(x, dict)) else "未錄"),
+        "rhythm": _role_state("rhythm", rhythm),
+        "melody": _role_state("melody", melody),
         "skipped": skipped,
-        "mix": mix_settings(meta),
+        "mix": settings,
     }
+
+
+def precompute_journey_layers(meta: dict) -> None:
+    """作詞完成後、遊客選歌手期間，先處理收音；ACE 忙碌時不執行。"""
+    from app.ops.perf_settings import get
+
+    if not get().get("cache_analysis") or not layers_enabled():
+        return
+    import threading
+
+    jid = meta.get("id")
+    entries = [dict(s) for s in (meta.get("sounds") or []) if isinstance(s, dict)]
+    bpm, key = meta.get("bpm"), meta.get("key")
+
+    def work() -> None:
+        try:
+            from app.audio import mix_layers
+            from app.ops.preflight import busy_state
+
+            if busy_state()["busy"]:
+                return
+            for entry in entries:
+                role = entry.get("role")
+                if role not in VALID_ROLES or entry.get("usable") is False:
+                    continue
+                path = store.sounds_dir(jid) / str(entry.get("filename") or "")
+                if not path.exists():
+                    continue
+                item = mix_layers._as_material(
+                    {"path": str(path), "role": role, "filename": path.name, "analysis": entry.get("analysis") or {}},
+                    role,
+                )
+                if not item:
+                    continue
+                analysis = item.get("analysis") or {}
+                kind = item.get("mix_class")
+                if kind == "environment":
+                    mix_layers.prepare_environment_layer(str(path), analysis)
+                elif analysis.get("usable") and kind == "rhythm":
+                    mix_layers.prepare_rhythm_layer(str(path), analysis, bpm)
+                elif analysis.get("usable") and kind == "melody":
+                    mix_layers.prepare_melody_layer(str(path), analysis, key)
+        except Exception as e:
+            print(f"[journey] recording precompute skip: {e}")
+
+    import contextvars
+
+    ctx = contextvars.copy_context()
+    thread = threading.Thread(target=ctx.run, args=(work,), name="recording-precompute", daemon=True)
+    from app.bridge.common import worker_enabled
+
+    if worker_enabled():
+        from app.bridge.worker import CURRENT_JOB
+
+        job = CURRENT_JOB.get()
+        if job is not None:
+            job["precompute"] = thread
+    thread.start()
+    return thread
 
 
 def apply_layers_to_output(meta: dict, mixed_name: str, *, kind: str) -> dict:
@@ -263,28 +373,26 @@ def apply_layers_to_output(meta: dict, mixed_name: str, *, kind: str) -> dict:
     if cache.get(kind) == cache_id and mixed_path.exists():
         return meta
 
-    rhythm = None
-    melody = None
-    if rhythm_s:
-        rhythm = {
-            "path": str(store.sounds_dir(meta["id"]) / rhythm_s["filename"]),
-            "analysis": (rhythm_s.get("analysis") or {"usable": rhythm_s.get("usable")}),
-        }
-        if rhythm_s.get("analysis"):
-            rhythm["analysis"] = {**rhythm_s["analysis"], "usable": rhythm_s.get("usable")}
-    if melody_s:
-        melody = {
-            "path": str(store.sounds_dir(meta["id"]) / melody_s["filename"]),
-            "analysis": melody_s.get("analysis") or {"usable": melody_s.get("usable")},
-        }
-        if melody_s.get("analysis"):
-            melody["analysis"] = {**melody_s["analysis"], "usable": melody_s.get("usable")}
+    packed = []
+    for entry in (melody_s, rhythm_s):
+        if not entry:
+            continue
+        analysis = entry.get("analysis") or {"usable": entry.get("usable")}
+        if entry.get("analysis"):
+            analysis = {**entry["analysis"], "usable": entry.get("usable")}
+        packed.append(
+            {
+                "path": str(store.sounds_dir(meta["id"]) / entry["filename"]),
+                "role": entry.get("role"),
+                "filename": entry.get("filename"),
+                "analysis": analysis,
+            }
+        )
 
     try:
         mix, sr, report = mix_layers_onto_base(
             base_path,
-            rhythm=rhythm,
-            melody=melody,
+            materials=packed,
             song_bpm=meta.get("bpm"),
             song_key=meta.get("key"),
             settings=settings,
@@ -302,8 +410,91 @@ def apply_layers_to_output(meta: dict, mixed_name: str, *, kind: str) -> dict:
     return meta
 
 
+def _current_mix_key(meta: dict, base_path: Path) -> Optional[str]:
+    materials = [m for m in (pick_role_material(meta, ROLE_RHYTHM), pick_role_material(meta, ROLE_MELODY)) if m]
+    if not materials or not base_path.exists():
+        return None
+    return mix_key(
+        base_path,
+        [
+            {
+                "slot": m.get("slot"),
+                "role": m.get("role"),
+                "filename": m.get("filename"),
+                "version": m.get("version"),
+                "usable": m.get("usable"),
+                "clip_start": m.get("clip_start"),
+                "clip_end": m.get("clip_end"),
+                "user_excluded": m.get("user_excluded"),
+            }
+            for m in materials
+        ],
+        mix_settings(meta),
+    )
+
+
+def reuse_candidate_mix(meta: dict, candidate_file: str) -> bool:
+    """候選與成品的底檔及收音相同時，直接複製已完成的 E 版混音。"""
+    from app.ops.perf_settings import get
+
+    if not get().get("reuse_mix"):
+        return False
+    if not layers_enabled() or not mix_settings(meta).get("enabled", True):
+        return False
+    if meta.get("layer_mix_error"):
+        return False
+    out_dir = store.output_dir(meta["id"])
+    src = out_dir / candidate_file
+    dest = out_dir / "final.mp3"
+    src_base = out_dir / f"{src.stem}.base{src.suffix}"
+    dest_base = out_dir / "final.base.mp3"
+    cache = meta.get("layer_mix_cache") if isinstance(meta.get("layer_mix_cache"), dict) else {}
+    kind = f"candidate-{src.stem[len('candidate_'):]}" if src.stem.startswith("candidate_") else ""
+    if not kind or not src.exists() or not src_base.exists() or not dest_base.exists():
+        return False
+    src_key = _current_mix_key(meta, src_base)
+    dest_key = _current_mix_key(meta, dest_base)
+    if not src_key or cache.get(kind) != f"{kind}:{src_key}":
+        return False
+    if _content_sha_file(src_base) != _content_sha_file(dest_base):
+        return False
+    shutil.copy2(src, dest)
+    cache["final"] = f"final:{dest_key}"
+    meta["layer_mix_cache"] = cache
+    meta["layer_status"] = public_layer_status(meta)
+    return True
+
+
+def _content_sha_file(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _remote_layer_operation(meta: dict, operation: str) -> dict:
+    from fastapi import HTTPException
+    from app.bridge.client import execute
+    from app.bridge.common import BridgeError
+
+    try:
+        result = execute(meta["id"], operation, meta=meta, save=False)
+    except BridgeError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    meta.clear()
+    meta.update(result)
+    return meta
+
+
 def restore_base_outputs(meta: dict) -> dict:
     """關閉功能或重混前，把對外檔還原成底檔。"""
+    from app.bridge.common import client_enabled
+
+    if client_enabled():
+        return _remote_layer_operation(meta, "restore")
     out_dir = store.output_dir(meta["id"])
     for name in filter(None, [meta.get("preview_file"), meta.get("final_file"), meta.get("final_voice_file")]):
         mixed = out_dir / name
@@ -323,6 +514,10 @@ def restore_base_outputs(meta: dict) -> dict:
 
 
 def remix_existing_outputs(meta: dict) -> dict:
+    from app.bridge.common import client_enabled
+
+    if client_enabled():
+        return _remote_layer_operation(meta, "remix")
     if meta.get("preview_file"):
         apply_layers_to_output(meta, meta["preview_file"], kind="preview")
     for c in meta.get("final_candidates") or []:

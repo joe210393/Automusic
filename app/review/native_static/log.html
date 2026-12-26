@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>生成紀錄</title>
+  <style>
+    body { margin: 0; font-family: "PingFang TC", sans-serif; background: #f6f1e8; color: #1a2b4a; }
+    main { max-width: 860px; margin: 24px auto; padding: 0 16px 48px; }
+    pre { background: #fffdf9; padding: 16px; border-radius: 12px; overflow: auto; white-space: pre-wrap; }
+    a { color: #1a2b4a; }
+  </style>
+</head>
+<body>
+  <main>
+    <p><a href="/">回遊客流程</a></p>
+    <h1>LM Studio 與 ACE-STEP 生成紀錄</h1>
+    <pre id="box">讀取中…</pre>
+  </main>
+  <script>
+    fetch("/api/review/generation-log", { credentials: "same-origin" })
+      .then(async (res) => {
+        const data = await res.json();
+        document.getElementById("box").textContent = JSON.stringify(data, null, 2);
+      })
+      .catch((err) => {
+        document.getElementById("box").textContent = String(err);
+      });
+  </script>
+</body>
+</html>

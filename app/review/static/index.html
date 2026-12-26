@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>蘇澳拾音｜總經理驗收</title>
+  <link rel="stylesheet" href="/assets/review.css" />
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <p class="eyebrow">蘇澳拾音 V1 臨時驗收</p>
+      <h1>上傳、試聽、比較</h1>
+      <p class="lead">這是隔離測試站。請先輸入驗證碼。素材不會寫進正式作品。</p>
+    </header>
+
+    <section id="loginPanel" class="card">
+      <label for="code">驗證碼</label>
+      <input id="code" type="password" autocomplete="one-time-code" />
+      <button id="btnLogin" type="button">進入驗收</button>
+      <p id="loginStatus" class="status"></p>
+    </section>
+
+    <section id="workPanel" class="card" hidden>
+      <div class="row">
+        <label>角色
+          <select id="role">
+            <option value="rhythm">節奏</option>
+            <option value="melody">旋律</option>
+          </select>
+        </label>
+        <label>任務
+          <select id="slot">
+            <option value="sound1">測試軌一</option>
+            <option value="sound2">測試軌二</option>
+          </select>
+        </label>
+      </div>
+
+      <h2>載入測試素材</h2>
+      <p class="hint">一鍵送進與上傳相同的分析流程，不依檔名決定結果。</p>
+      <div id="sampleButtons" class="row"></div>
+
+      <h2>自行選檔</h2>
+      <input id="file" type="file" accept=".wav,.mp3,audio/wav,audio/mpeg" />
+      <button id="btnUpload" type="button">上傳並分析</button>
+
+      <h2>目前素材</h2>
+      <div id="soundList"></div>
+      <audio id="player" controls></audio>
+      <p id="workStatus" class="status"></p>
+
+      <h2>比較版本</h2>
+      <p class="hint">預設先聽「片頭＋中段」。正式預設仍維持片頭版，方便對照。切換 A / B / B2 會留在同一秒。</p>
+      <div class="row">
+        <button id="btnPrepare" type="button">產出 A / B / B2</button>
+        <button id="btnPlayA" type="button">A 原版</button>
+        <button id="btnPlayB" type="button">B 片頭</button>
+        <button id="btnPlayB2" type="button">B2 片頭＋中段</button>
+      </div>
+      <div class="row">
+        <button id="btnSeekMid" type="button">從中段前兩秒播放</button>
+        <button id="btnMuteRhythm" type="button">節奏靜音後重混</button>
+        <button id="btnMuteMelody" type="button">旋律靜音後重混</button>
+      </div>
+      <audio id="songPlayer" controls></audio>
+      <p>
+        <a id="dlA" href="/api/review/audio/base">下載 A</a>
+        ·
+        <a id="dlB" href="/api/review/audio/intro">下載 B</a>
+        ·
+        <a id="dlB2" href="/api/review/audio/background">下載 B2</a>
+      </p>
+      <pre id="reportBox"></pre>
+    </section>
+  </main>
+  <script src="/assets/review.js"></script>
+</body>
+</html>

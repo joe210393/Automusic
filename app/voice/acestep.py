@@ -44,6 +44,15 @@ ACESTEP_CAPTION_MODE = (
 # clamped＝BPM 限在 88–118（預設）；fixed＝沿用現場分析；lm＝不指定，交給 ACE 5Hz LM（曾給到 200 BPM）
 ACESTEP_METAS_MODE = (os.getenv("ACESTEP_METAS_MODE") or "clamped").strip().lower()
 ACESTEP_POLL_INTERVAL = float(os.getenv("ACESTEP_POLL_INTERVAL", "2.0"))
+
+
+def _ace_poll_interval() -> float:
+    if "ACESTEP_POLL_INTERVAL" not in os.environ:
+        from app.ops.perf_settings import get
+
+        if get().get("fast_poll"):
+            return 0.5
+    return ACESTEP_POLL_INTERVAL
 # ACE 單一工作佇列：前面排了幾首就要多等幾首的時間，活動尖峰需留足
 ACESTEP_TIMEOUT_SEC = float(os.getenv("ACESTEP_TIMEOUT_SEC", "1800"))
 # 只有主歌＋副歌的舊歌詞用短長度；有主歌二／橋段的完整歌詞用 FULL
@@ -485,12 +494,56 @@ def _generate_via_local_api(
             f"{lm_status.get('error') or lm_status.get('loaded_lm_model')}"
         )
 
+    from app.bridge.common import BridgeError, worker_enabled
+
+    if worker_enabled():
+        required = {
+            "model": "acestep-v15-xl-turbo",
+            "thinking": True,
+            "audio_duration": 180.0,
+            "batch_size": 1,
+            "inference_steps": 8,
+            "shift": 3.0,
+            "audio_format": "wav",
+        }
+        if any(body.get(k) != v for k, v in required.items()):
+            raise BridgeError("ACE-STEP 生成參數與指定設定不符，已停止製作。")
+        if not (
+            lm_status.get("ok")
+            and lm_status.get("models_initialized")
+            and lm_status.get("loaded_model") == "acestep-v15-xl-turbo"
+            and lm_status.get("loaded_lm_model") == "acestep-5Hz-lm-4B"
+            and lm_status.get("thinking_effective")
+        ):
+            raise BridgeError("本機 ACE-STEP 指定模型目前離線或尚未就緒，請稍後再試。")
+
     r = requests.post(
         f"{ACESTEP_URL}/release_task",
         headers=_headers(),
         json=body,
         timeout=60,
     )
+    if worker_enabled():
+        from app.bridge.worker import CURRENT_JOB, log
+
+        job = CURRENT_JOB.get() or {}
+        try:
+            response_data = r.json().get("data") or {}
+        except Exception:
+            response_data = {}
+        log({
+            "event": "ace_call",
+            "job": job.get("id"),
+            "journey_id": job.get("journey_id"),
+            "url": f"{ACESTEP_URL}/release_task",
+            "http_status": r.status_code,
+            "task_id": response_data.get("task_id") if isinstance(response_data, dict) else None,
+            **{k: body.get(k) for k in (
+                "model", "thinking", "inference_steps", "shift",
+                "audio_duration", "batch_size", "audio_format",
+            )},
+            "lm_model": lm_status.get("loaded_lm_model"),
+        })
     if r.status_code >= 400:
         raise RuntimeError(f"ACE-Step release_task HTTP {r.status_code}: {r.text[:300]}")
     wrap = r.json()
@@ -522,7 +575,7 @@ def _generate_via_local_api(
             if progress:
                 progress(50, "AI 正在作曲唱歌")
             print(f"[acestep] query_result retry after {type(e).__name__}")
-            time.sleep(ACESTEP_POLL_INTERVAL)
+            time.sleep(_ace_poll_interval())
             continue
         if qr.status_code >= 400:
             raise RuntimeError(f"ACE-Step query_result HTTP {qr.status_code}: {qr.text[:300]}")
@@ -534,7 +587,7 @@ def _generate_via_local_api(
         elif isinstance(qdata, dict):
             row = qdata
         if not isinstance(row, dict):
-            time.sleep(ACESTEP_POLL_INTERVAL)
+            time.sleep(_ace_poll_interval())
             continue
 
         status = row.get("status")
@@ -612,7 +665,7 @@ def _generate_via_local_api(
 
         if progress:
             progress(55, "AI 正在作曲唱歌")
-        time.sleep(ACESTEP_POLL_INTERVAL)
+        time.sleep(_ace_poll_interval())
 
     raise RuntimeError(f"ACE-Step 逾時（status={last_status}）")
 
@@ -814,6 +867,12 @@ def generate_candidates(
             caption_mode=caption_mode,
             metas_mode=metas_mode,
         )
+        from app.bridge.common import BridgeError, client_enabled, worker_enabled
+
+        if client_enabled():
+            raise BridgeError("請透過旅行網站使用本機 ACE-STEP 製作歌曲。")
+        if worker_enabled():
+            return _generate_via_local_api(**kwargs)
         if force_local or local_available():
             return _generate_via_local_api(**kwargs)
         if ACESTEP_REMOTE_URLS:
